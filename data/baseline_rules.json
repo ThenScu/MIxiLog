@@ -1,0 +1,21 @@
+{
+  "mu": 20.90942284884263,
+  "sigma": 86.89088056039951,
+  "mean_bytes": 17096.5080506595,
+  "p50": 3047.0,
+  "p90": 34657.0,
+  "p99": 3421948.0,
+  "z_threshold": 3,
+  "error_rate_threshold": 0.5,
+  "f1_ecod_vs_zscore": null,
+  "total_requests": 1569064,
+  "n_hosts": 75041,
+  "success_rate": 0.9934808267859054,
+  "total_records": 1569064,
+  "p50_bytes": 3047.0,
+  "p90_bytes": 34657.0,
+  "p99_bytes": 3421948.0,
+  "mu_requests": 20.90942284884263,
+  "sigma_requests": 86.89088056039951,
+  "threshold_z": 3.0
+}

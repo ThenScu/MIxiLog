@@ -1,0 +1,24 @@
+# --- Dữ liệu log thô (nặng: nasa ~161MB, ecommerce ~3.3GB, ai cần tự tải/copy) ---
+*.log
+*.log.*
+data/access.log
+data/nasa_access.log
+data/ecommerce_access.log
+data/raw/
+!data/raw/.gitkeep
+
+# --- Kết quả Spark sinh ra (nặng, chạy pipeline là có lại, không cần push) ---
+data/output/
+data/processed/*.csv
+data/processed/daily_traffic.csv/
+data/processed/anomalies_zscore.csv/
+data/processed/host_features_ecod.csv/
+!data/processed/.gitkeep
+
+# --- Python / Streamlit ---
+__pycache__/
+*.pyc
+.venv/
+venv/
+.streamlit/
+*.egg-info/
