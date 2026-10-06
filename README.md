@@ -39,7 +39,9 @@ docker exec -it spark-master /opt/spark/bin/spark-submit \
 > - File log trong container nằm ở `/data/` (mount từ `./data/` cục bộ — copy `access.log` vào đó trước).
 > - Sau khi xong, copy artifacts về chỗ dashboard đọc:
 >   `cp data/output/baseline_rules.json data/baseline_rules.json` (CSV thì app đọc trực tiếp từ `data/output/*` hoặc `data/processed/*`).
-> - ECOD chạy trên image gốc sẽ tự skip (thiếu pyod) và pipeline vẫn xuất đủ CSV; muốn F1 thì `docker exec spark-master pip install pyod scikit-learn` rồi chạy lại.
+> - Image gốc thiếu `pandas/pyod/scikit-learn` nên 8 model (ECOD/IForest/CBLOF/LOF/COPOD + 3 HYBRID)
+>   sẽ tự skip (F1=null) nhưng pipeline vẫn xuất đủ CSV; muốn đủ F1 + runtime thì cài trước rồi chạy lại:
+>   `docker exec spark-master pip install pandas pyod scikit-learn` rồi bắn lại job spark-submit.
 
 ## Yêu cầu môi trường
 
@@ -50,5 +52,10 @@ docker exec -it spark-master /opt/spark/bin/spark-submit \
 
 - `data/processed/daily_traffic.csv` — requests theo ngày + Moving Average 3 ngày
 - `data/processed/anomalies_zscore.csv` — các host có Z-Score > 3
-- `data/processed/host_features_ecod.csv` — đặc trưng đa biến + nhãn ECOD
-- `data/baseline_rules.json` — ngưỡng chuẩn (mu, sigma, P99) cho dashboard dùng lại
+- `data/processed/host_features_ecod.csv` — đặc trưng đa biến + nhãn 8 model (5 đơn + 3 hybrid)
+- `data/baseline_rules.json` — ngưỡng chuẩn (mu, sigma, P99) + `f1_scores`/`runtimes` 8 model cho dashboard dùng lại
+
+> So sánh 8 model trên cùng 4 đặc trưng chuẩn hoá: ECOD, IForest, CBLOF, LOF, COPOD,
+> HYBRID (KMeans+IForest, baseline cũ), HYBRID (KMeans+LOF) *MỚI*, HYBRID (IForest+COPOD) *MỚI*.
+> 2 hybrid mới dùng chung công thức fusion min-max avg + ngưỡng top-rate theo Z-Score;
+> dashboard Tab 1 tự highlight model F1 cao nhất kèm thời gian chạy.

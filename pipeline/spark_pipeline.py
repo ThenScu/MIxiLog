@@ -3,7 +3,9 @@
 TẦNG 1 — BATCH PROCESSING (chạy Offline bằng PySpark).
 
 Chức năng: đọc log thô -> làm sạch -> tính các giải thuật thống kê
-(Mean, P50/P90/P99, Moving Average 3 ngày, Z-Score, ECOD + F1-Score)
+(Mean, P50/P90/P99, Moving Average 3 ngày, Z-Score, so sánh 6 mô hình
+ECOD + IForest + CBLOF + LOF + COPOD + 3 HYBRID(KMeans+IForest, KMeans+LOF, IForest+COPOD)
+bằng F1-Score và thời gian chạy)
 -> xuất artifacts CSV + file ngưỡng chuẩn `baseline_rules.json`.
 
 Cách chạy local (không cần Docker):
@@ -223,24 +225,40 @@ def zscore_anomalies(df):
     return anomalies, mu, sigma
 
 
-def ecod_model(df, anomalies_z, mu, sigma):
-    """4) TRÍCH XUẤT ĐẶC TRƯNG ĐA BIẾN + mô hình ECOD, đo F1-Score so với Z-Score.
+def compare_models(df, anomalies_z, mu, sigma):
+    """4) TRÍCH XUẤT ĐẶC TRƯNG ĐA BIẾN + SO SÁNH 6 MÔ HÌNH, đo F1 và thời gian chạy.
 
     - Vì log thô KHÔNG có nhãn thật (không ai gán sẵn "host này là tấn công"), ta dùng
       nhãn GIẢ (pseudo-ground-truth) từ Z-Score: host nào Z > 3 coi như "bất thường thật".
-      Mục đích KHÔNG phải chứng minh ECOD đúng tuyệt đối, mà để ĐO ĐỘ NHẤT QUÁN
-      giữa phương pháp đơn biến (Z-Score) và đa biến (ECOD).
+      Mục đích KHÔNG phải chứng minh model đúng tuyệt đối, mà để ĐO ĐỘ NHẤT QUÁN
+      giữa phương pháp đơn biến (Z-Score) và các phương pháp đa biến.
     - 4 đặc trưng mỗi host:
         total_requests  = số request (độ "ồn ào" của host)
         error_rate      = tỉ lệ response 4xx/5xx (cao -> nghi rà quét lỗ hổng)
         unique_endpoints= số resource khác nhau (cao -> nghi crawl toàn site)
         avg_bytes       = dung lượng TB mỗi request (cao -> nghi leech tài nguyên)
-    - ECOD (Empirical Cumulative Outlier Detection, thư viện pyod): với mỗi chiều,
-      ước lượng hàm phân phối thực nghiệm ECDF ở 2 đuôi, lấy -log để ra điểm outlier;
-      cộng điểm các chiều -> host nào lệch đồng thời nhiều chiều sẽ nổi lên.
-    - F1 = 2*P*R/(P+R): trung bình điều hoà của Precision và Recall giữa 2 phương pháp.
+    - 5 mô hình đơn so sánh trên CÙNG đặc trưng đã chuẩn hoá (StandardScaler):
+        ECOD   (pyod): phân phối thực nghiệm ECDF từng chiều, cộng điểm -log 2 đuôi.
+        IForest(pyod): rừng cây cắt ngẫu nhiên — điểm bất thường bị "cô lập" sau vài nhát cắt.
+        CBLOF  (pyod): họ KMeans — cụm host trước, host xa centroid cụm mình thì bất thường.
+        LOF    (pyod): mật độ cục bộ — host thưa hơn hẳn K láng giềng thì bất thường.
+          Bổ sung điểm mù của IForest (IForest kém với cụm dày đặc, LOF mạnh).
+        COPOD  (pyod): bản kế nhiệm của ECOD (2020), không tham số, dùng copula thực nghiệm.
+          Cặp thống kê hiện đại để đi cùng IForest trong hybrid mới.
+    - 3 HYBRID (score fusion): chuẩn hoá 2 điểm số về [0,1] rồi lấy trung bình cộng.
+        hybrid (KMeans + IForest): baseline cũ — cụm toàn cục + cô lập cục bộ.
+        hybrid_kmeans_lof (KMeans + LOF): cụm toàn cục + mật độ cục bộ.
+          KMeans bắt nhóm hành vi, LOF bắt điểm thưa trong/cạnh cụm.
+        hybrid_iforest_copod (IForest + COPOD): cô lập + thống kê copula.
+          Hai họ trực giao nên cộng hưởng mạnh, ít tương quan sai số.
+      Fusion trung bình thay vì vote cứng AND/OR vốn giòn khi 1 model sai.
+    - F1 = 2*P*R/(P+R): trung bình điều hoà của Precision và Recall giữa mỗi model và nhãn giả.
+    - Runtime: đo bằng time.time() quanh từng fit_predict/fusion để chứng minh
+      model mạnh hơn đánh đổi thời gian tính (trả lời câu hỏi "sao job chạy lâu").
     """
     from pyspark.sql.functions import approx_count_distinct  # noqa: F401 (giữ import tường minh cho dễ đọc)
+
+    FEATURES = ["total_requests", "error_rate", "unique_endpoints", "avg_bytes"]
 
     # Gom 4 đặc trưng về 1 bảng mỗi-host-1-dòng (toàn bộ phép nặng chạy phân tán trên Spark)
     feats = (df.groupBy("host").agg(
@@ -256,32 +274,127 @@ def ecod_model(df, anomalies_z, mu, sigma):
     bad_hosts = anomalies_z.select("host").withColumn("true_label", F.lit(1))
     feats = feats.join(bad_hosts, on="host", how="left").fillna({"true_label": 0})
 
-    pdf = None
-    f1 = None
+    f1_scores = {}
+    runtimes = {}
     try:
         # toPandas() đòi pandas trên driver — image Docker gốc KHÔNG có sẵn nên phải nằm
         # trong try cùng với các import dưới. Sập ở đây là bình thường, pipeline vẫn chạy tiếp.
         pdf = feats.toPandas()  # Chỉ collect bảng host (vài trăm nghìn dòng là cùng) — nhẹ hơn nhiều so với 11.8M dòng log
-        # Chuẩn hoá trước khi đưa vào ECOD vì 4 đặc trưng có thang đo khác nhau
-        # (request đếm bằng nghìn, error_rate chỉ 0..1 — không scale thì ECOD sẽ bị lệch).
+        # Chuẩn hoá vì 4 đặc trưng có thang đo khác nhau
+        # (request đếm bằng nghìn, error_rate chỉ 0..1 — không scale thì model bị lệch).
+        import math
+        import time
         from sklearn.preprocessing import StandardScaler
+        from sklearn.cluster import KMeans
         from sklearn.metrics import f1_score
         from pyod.models.ecod import ECOD
+        from pyod.models.iforest import IForest
+        from pyod.models.cblof import CBLOF
+        from pyod.models.lof import LOF
+        from pyod.models.copod import COPOD
 
-        X = pdf[["total_requests", "error_rate", "unique_endpoints", "avg_bytes"]].fillna(0).to_numpy(dtype=float)
+        X = pdf[FEATURES].fillna(0).to_numpy(dtype=float)
         Xs = StandardScaler().fit_transform(X)
-        # contamination="auto" để ECOD tự ước lượng tỉ lệ outlier thay vì đoán mò cố định
-        pdf["ecod_label"] = ECOD(contamination="auto").fit_predict(Xs)
-        # So sánh ECOD (đa biến, không giám sát) với nhãn giả Z-Score (đơn biến)
-        f1 = float(f1_score(pdf["true_label"], pdf["ecod_label"], zero_division=0))
-        print(f"[ECOD] F1(ECOD vs Z-Score pseudo-label) = {f1:.4f}")
+        y_true = pdf["true_label"].to_numpy(dtype=int)
+
+        # contamination cho pyod PHẢI là float (bản cũ dùng "auto" chỉ hợp lệ với
+        # sklearn IsolationForest cũ; pyod 2.1 gọi contamination.eval() nên chuỗi
+        # gây AttributeError). Dùng tỉ lệ bất thường quan sát từ nhãn giả Z-Score
+        # để 5 model + 3 hybrid so sánh công bằng cùng một ngưỡng kỳ vọng.
+        # Kẹp [0.001, 0.4]: đủ nhỏ để không gắn cờ tràn lan, đủ lớn để pyod không
+        # suy biến khi rate ~ 0.0003 (115/333k host như log thật).
+        rate_observed = float(sum(y_true)) / len(y_true) if len(y_true) else 0.01
+        contamination = max(0.001, min(0.4, rate_observed if rate_observed > 0 else 0.01))
+
+        # ---- 5 model đơn: cùng contamination float, fit() + .labels_ (fit_predict đã deprecated ở pyod 2.x) ----
+        models = {
+            "ecod": ECOD(contamination=contamination),
+            # random_state cố định để chạy lại ra cùng kết quả (tái lập được cho báo cáo)
+            "iforest": IForest(n_estimators=100, contamination=contamination, random_state=42),
+            "cblof": CBLOF(n_clusters=8, contamination=contamination, random_state=42),
+            # LOF: mật độ cục bộ, n_neighbors=20 là default chuẩn pyod/sklearn
+            "lof": LOF(n_neighbors=20, contamination=contamination),
+            # COPOD: không tham số, không cần random_state
+            "copod": COPOD(contamination=contamination),
+        }
+        fitted = {}
+        for name, model in models.items():
+            t0 = time.time()
+            model.fit(Xs)
+            pdf[name + "_label"] = [int(v) for v in list(model.labels_)]
+            dt = time.time() - t0
+            runtimes[name] = round(dt, 3)
+            fitted[name] = model
+            f1_scores[name] = float(f1_score(y_true, pdf[name + "_label"], zero_division=0))
+            print(f"[{name.upper()}] F1(vs Z-Score pseudo-label) = {f1_scores[name]:.4f} | {dt:.2f}s")
+
+        def _minmax(a):
+            """Chuẩn hoá mảng về [0,1] (cao = càng bất thường); mảng hằng -> toàn 0 để khỏi chia cho 0."""
+            lo, hi = float(min(a)), float(max(a))
+            return [(v - lo) / (hi - lo) for v in a] if hi > lo else [0.0] * len(a)
+
+        def _fuse_and_cut(score_a, score_b, label_name):
+            """Fusion trung bình 2 điểm đã min-max + ngưỡng top-rate theo Z-Score.
+
+            - Ngưỡng cắt = tỉ lệ bất thường quan sát từ Z-Score (vd: Z bắt 5% host
+              thì hybrid cũng lấy top 5% điểm cao nhất) — luôn có ít nhất 1 host
+              bị gắn cờ để tránh bảng rỗng.
+            - Công thức: k = ceil(rate*n) host điểm cao nhất;
+              cutoff = phần tử đứng thứ (n-k) sau khi sort tăng dần.
+              (Bản đầu dùng int(n*(1-rate))-1 bị lệch 1 khiến gắn cờ thừa.)
+            """
+            t0 = time.time()
+            fused = [0.5 * a + 0.5 * b for a, b in zip(_minmax(score_a), _minmax(score_b))]
+            rate = max(float(sum(y_true)) / len(y_true), 1.0 / len(y_true))
+            n = len(fused)
+            k = max(1, math.ceil(rate * n))
+            cutoff = sorted(fused)[n - k]
+            labels = [1 if s >= cutoff else 0 for s in fused]
+            dt = time.time() - t0
+            f1 = float(f1_score(y_true, labels, zero_division=0))
+            return labels, f1, dt, rate
+
+        # ---- Điểm số thô cho fusion (tái dùng model đã fit, khỏi fit lại IForest) ----
+        # KMeans: khoảng cách tới centroid gần nhất (xa = bất thường toàn cục).
+        t0 = time.time()
+        n_clusters = max(2, min(8, len(pdf)))  # Kẹp số cụm: đủ chia nhóm hành vi, không vượt số host
+        km_dist = KMeans(n_clusters=n_clusters, n_init=10, random_state=42).fit(Xs).transform(Xs).min(axis=1)
+        runtimes["kmeans_dist"] = round(time.time() - t0, 3)
+        # IForest (pyod): decision_scores_ càng cao càng bất thường — dùng trực tiếp,
+        # KHÔNG đảo dấu (chỉ khi dùng sklearn score_samples gốc mới phải lấy âm).
+        iso_score = list(fitted["iforest"].decision_scores_)
+        # LOF: decision_scores_ của pyod (cao = càng thưa so với láng giềng).
+        lof_score = list(fitted["lof"].decision_scores_)
+        # COPOD: decision_scores_ (cao = càng lệch copula thực nghiệm).
+        copod_score = list(fitted["copod"].decision_scores_)
+
+        # ---- 3 HYBRID: cùng công thức fusion, khác cặp bổ trợ ----
+        hybrids = {
+            # Baseline cũ giữ lại để so sánh công bằng với 2 hybrid mới.
+            "hybrid": (list(km_dist), list(iso_score),
+                       f"KMeans k={n_clusters} + IForest"),
+            # MỚI 1 (KMeans + Mới): cụm toàn cục + mật độ cục bộ.
+            "hybrid_kmeans_lof": (list(km_dist), list(lof_score),
+                                  f"KMeans k={n_clusters} + LOF"),
+            # MỚI 2 (Isolation + Mới): cô lập + thống kê copula hiện đại.
+            "hybrid_iforest_copod": (list(iso_score), list(copod_score),
+                                     "IForest + COPOD"),
+        }
+        for hname, (sa, sb, desc) in hybrids.items():
+            labels, f1, dt, rate = _fuse_and_cut(sa, sb, hname)
+            pdf[hname + "_label"] = labels
+            f1_scores[hname] = f1
+            runtimes[hname] = round(dt, 3)
+            print(f"[{hname.upper()}] F1(vs Z-Score pseudo-label) = {f1:.4f} "
+                  f"({desc}, ngưỡng top {rate:.1%}) | {dt:.2f}s")
+
         # Trả về DataFrame Spark để ghi CSV (chuyển ngược từ pandas sang Spark cho đồng nhất)
-        return df.sparkSession.createDataFrame(pdf), f1
+        return df.sparkSession.createDataFrame(pdf), f1_scores, runtimes
     except ImportError as e:
-        # Thiếu pandas/pyod/sklearn (đúng tình trạng image Docker gốc): bỏ qua ECOD nhưng
+        # Thiếu pandas/pyod/sklearn (đúng tình trạng image Docker gốc): bỏ qua so sánh model nhưng
         # VẪN TRẢ bảng features Spark nguyên thủy để pipeline ghi CSV + baseline bình thường.
-        print(f"[ECOD] Bỏ qua (thiếu thư viện: {e}). Muốn F1-Score: pip install pandas pyod scikit-learn rồi chạy lại.")
-        return feats, None
+        print(f"[MODELS] Bỏ qua (thiếu thư viện: {e}). Muốn F1-Score: pip install pandas pyod scikit-learn rồi chạy lại.")
+        return feats, {}, {}
 
 
 def write_single_csv(df, path):
@@ -325,12 +438,12 @@ def main():
         desc = descriptive_stats(df)          # Mean, P50/P90/P99 của bytes
         daily = daily_traffic(df)             # Requests theo ngày + MA3
         anomalies, mu, sigma = zscore_anomalies(df)  # Z-Score theo host
-        host_ecod, f1 = ecod_model(df, anomalies, mu, sigma)  # ECOD + F1
+        host_models, f1_scores, runtimes = compare_models(df, anomalies, mu, sigma)  # 5 đơn + 3 hybrid + timing
 
         # ---- XUẤT ARTIFACTS: 3 file CSV tóm tắt ----
         write_single_csv(daily, os.path.join(args.output, "daily_traffic.csv"))
         write_single_csv(anomalies, os.path.join(args.output, "anomalies_zscore.csv"))
-        write_single_csv(host_ecod, os.path.join(args.output, "host_features_ecod.csv"))
+        write_single_csv(host_models, os.path.join(args.output, "host_features_ecod.csv"))
 
         # ---- XUẤT NGƯỠNG CHUẨN cho tầng dashboard realtime dùng lại ----
         # Ghi SUPERSET 2 bộ key để tương thích cả hai phía:
@@ -343,7 +456,9 @@ def main():
             "p50": desc["p50"], "p90": desc["p90"], "p99": desc["p99"],  # Phân vị dung lượng
             "z_threshold": 3,                                # Ngưỡng Z-Score gắn cờ Traffic cao
             "error_rate_threshold": 0.5,                     # Ngưỡng error_rate gắn cờ nghi Scanner
-            "f1_ecod_vs_zscore": f1,                         # Độ nhất quán ECOD so với Z-Score
+            "f1_ecod_vs_zscore": f1_scores.get("ecod"),  # Giữ key cũ để dashboard cũ vẫn đọc được
+            "f1_scores": f1_scores,                     # F1 cả 8 key: 5 đơn + 3 hybrid
+            "runtimes": runtimes,                        # Thời gian chạy (giây) từng model/fusion
             "total_requests": total, "n_hosts": n_hosts,     # Quy mô dữ liệu lịch sử
             "success_rate": success_rate,                    # Tỉ lệ response < 400 (KPI dashboard)
             "total_records": total,                           # Alias tương thích script Docker

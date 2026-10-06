@@ -94,6 +94,11 @@ class LogInspector:
 
         Công thức Z-Score dùng lại đúng ngưỡng học từ lịch sử:
             Z = (số request của host trong file - mu) / sigma, gắn cờ nếu Z > 3.
+
+        Trả về tuple (alerts, summary):
+        - alerts: list host vi phạm (như cũ) — host nguy hiểm nhất (Z cao nhất) lên đầu.
+        - summary: dict {"total_hosts", "n_alert", "n_clean", "top_clean"} với top_clean
+          là 10 host SẠCH (không vi phạm rule nào), sort requests giảm dần.
         """
         mu = float(self.baseline.get("mu", 0.0))
         sigma = float(self.baseline.get("sigma", 1.0)) or 1.0  # Tránh chia cho 0
@@ -120,6 +125,7 @@ class LogInspector:
 
         # Áp 3 rule trên mỗi host đã gom
         alerts = []
+        clean = []
         for host, h in per_host.items():
             error_rate = h["errors"] / h["requests"] if h["requests"] else 0.0
             z = (h["requests"] - mu) / sigma
@@ -139,6 +145,16 @@ class LogInspector:
                                "max_bytes": h["max_bytes"],
                                "unique_endpoints": len(h["endpoints"]),
                                "flags": "; ".join(flags)})
+            else:
+                # Host sạch: giữ lại để đối chứng với bảng vi phạm
+                clean.append({"host": host, "requests": h["requests"],
+                              "z_score": round(z, 2), "error_rate": round(error_rate, 3),
+                              "max_bytes": h["max_bytes"],
+                              "unique_endpoints": len(h["endpoints"])})
         # Sắp xếp host nguy hiểm nhất (Z cao nhất) lên đầu bảng
         alerts.sort(key=lambda r: r["z_score"], reverse=True)
-        return alerts
+        # Host sạch sort requests giảm dần (host "ồn ào" nhất mà vẫn sạch lên đầu)
+        clean.sort(key=lambda r: r["requests"], reverse=True)
+        summary = {"total_hosts": len(per_host), "n_alert": len(alerts),
+                   "n_clean": len(clean), "top_clean": clean[:10]}
+        return alerts, summary

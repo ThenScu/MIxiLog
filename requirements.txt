@@ -1,6 +1,7 @@
 pyspark==3.5.1
 streamlit
 pandas
+numpy  # app.py import trực tiếp cho Mock Data (trước đây ăn theo pandas, giờ khai báo tường minh)
 plotly
 pyod
 scikit-learn
