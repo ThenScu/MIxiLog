@@ -96,22 +96,29 @@ def load_anomalies():
     ]), True
 
 
-def load_ecod():
-    """Tải bảng đặc trưng ECOD. Mock: 5 host kèm nhãn và F1 mẫu."""
-    df = _read_spark_csv("host_features_ecod.csv")
+def load_hybrid():
+    """Tải bảng đặc trưng + nhãn mô hình cốt lõi HYBRID (IForest+COPOD).
+
+    Đọc `host_features_hybrid.csv` (pipeline bản production); fallback
+    `host_features_ecod.csv` của artifacts cũ để dashboard cũ vẫn hiện được.
+    Mock: 5 host kèm nhãn hybrid mẫu khi chưa chạy pipeline.
+    """
+    df = _read_spark_csv("host_features_hybrid.csv")
+    if df is None or df.empty:
+        df = _read_spark_csv("host_features_ecod.csv")
     if df is not None and not df.empty:
         return df, False
     return pd.DataFrame([
         {"host": "199.72.81.55", "total_requests": 1200, "error_rate": 0.62,
-         "unique_endpoints": 310, "avg_bytes": 45000.0, "true_label": 1, "ecod_label": 1},
+         "unique_endpoints": 310, "avg_bytes": 45000.0, "true_label": 1, "hybrid_label": 1},
         {"host": "uplherc.upl.com", "total_requests": 900, "error_rate": 0.12,
-         "unique_endpoints": 120, "avg_bytes": 9000.0, "true_label": 1, "ecod_label": 1},
+         "unique_endpoints": 120, "avg_bytes": 9000.0, "true_label": 1, "hybrid_label": 1},
         {"host": "normal-user.vn", "total_requests": 25, "error_rate": 0.04,
-         "unique_endpoints": 8, "avg_bytes": 5200.0, "true_label": 0, "ecod_label": 0},
+         "unique_endpoints": 8, "avg_bytes": 5200.0, "true_label": 0, "hybrid_label": 0},
         {"host": "scanner-01.bot", "total_requests": 640, "error_rate": 0.81,
-         "unique_endpoints": 420, "avg_bytes": 1200.0, "true_label": 1, "ecod_label": 1},
+         "unique_endpoints": 420, "avg_bytes": 1200.0, "true_label": 1, "hybrid_label": 1},
         {"host": "office-gw.ctu", "total_requests": 40, "error_rate": 0.02,
-         "unique_endpoints": 12, "avg_bytes": 6100.0, "true_label": 0, "ecod_label": 0},
+         "unique_endpoints": 12, "avg_bytes": 6100.0, "true_label": 0, "hybrid_label": 0},
     ]), True
 
 
@@ -125,8 +132,11 @@ def load_baseline():
             pass
     return {"mu": 5.0, "sigma": 4.0, "mean_bytes": 8000.0, "p50": 3000.0,
             "p90": 20000.0, "p99": 50000.0, "z_threshold": 3,
-            "error_rate_threshold": 0.5, "f1_ecod_vs_zscore": 0.87,
-            "f1_scores": {}, "runtimes": {},
+            "error_rate_threshold": 0.5,
+            "core_model": {"name": "HYBRID (IForest+COPOD)", "f1": 0.6348,
+                           "runtime_s": 0.216},
+            "f1_scores": {"hybrid_iforest_copod": 0.6348},
+            "runtimes": {"hybrid_iforest_copod": 0.216},
             "total_requests": 1569898, "n_hosts": 1000, "success_rate": 0.92}, True
 
 
@@ -138,11 +148,11 @@ st.title("Phân tích Nhật ký Truy cập Máy chủ Web")
 
 daily, daily_mock = load_daily()
 anomalies, anom_mock = load_anomalies()
-ecod_df, ecod_mock = load_ecod()
+hybrid_df, hybrid_mock = load_hybrid()
 baseline, base_mock = load_baseline()
 
 # Cảnh báo nhẹ (màu vàng) thay vì crash đỏ khi đang dùng dữ liệu demo
-if daily_mock or anom_mock or base_mock:
+if daily_mock or anom_mock or hybrid_mock or base_mock:
     st.warning("Đang hiển thị DỮ LIỆU DEMO (chưa tìm thấy kết quả Spark). "
                "Hãy chạy `spark-submit pipeline/spark_pipeline.py` để xem số liệu thật.")
 
@@ -194,7 +204,7 @@ with tab1:
                      title="P50 << P99: phần lớn response nhỏ, số ít response rất lớn")
     st.plotly_chart(fig_bar, use_container_width=True)
 
-    # Bảng Top host bất thường + so sánh F1-Score các mô hình đa biến vs Z-Score
+    # Bảng Top host bất thường (Z-Score) + thẻ mô hình cốt lõi HYBRID (IForest+COPOD)
     st.subheader("Top Host bất thường (Z-Score > 3)")
     st.dataframe(anomalies.head(20), use_container_width=True)
     # Đối chứng "bên sạch": counter + mẫu host bình thường (không vi phạm ngưỡng nào)
@@ -203,12 +213,12 @@ with tab1:
         n_clean = max(n_hosts_total - n_anom, 0)
         st.info(f"Host bình thường: **{n_clean:,}** / {n_hosts_total:,} "
                 f"({n_clean / n_hosts_total:.2%} — không vi phạm Z > 3)")
-    st.subheader("Đặc trưng đa biến & nhãn các mô hình")
-    st.dataframe(ecod_df.head(20), use_container_width=True)
-    if "true_label" in ecod_df.columns:
+    st.subheader("Đặc trưng đa biến & nhãn mô hình cốt lõi")
+    st.dataframe(hybrid_df.head(20), use_container_width=True)
+    if "true_label" in hybrid_df.columns:
         # Mẫu host sạch: true_label == 0, ưu tiên host có requests gần mu nhất (điển hình nhất)
         mu_ref = float(baseline.get("mu", 0.0))
-        clean_pool = ecod_df[ecod_df["true_label"] == 0].copy()
+        clean_pool = hybrid_df[hybrid_df["true_label"] == 0].copy()
         if not clean_pool.empty:
             clean_pool["_dist_mu"] = (clean_pool["total_requests"] - mu_ref).abs()
             clean_sample = clean_pool.sort_values("_dist_mu").head(10).drop(columns=["_dist_mu"])
@@ -216,49 +226,41 @@ with tab1:
                                 "unique_endpoints", "avg_bytes"] if c in clean_sample.columns]
             st.subheader("Mẫu host bình thường (điển hình, gần mu nhất)")
             st.dataframe(clean_sample[cols], use_container_width=True)
-    # Đọc dict f1_scores mới (8 key: 5 đơn + 3 hybrid); baseline cũ chỉ có key đơn ecod thì fallback về 1 dòng.
-    f1_scores = dict(baseline.get("f1_scores") or {})
-    if not f1_scores and baseline.get("f1_ecod_vs_zscore") is not None:
-        f1_scores = {"ecod": baseline["f1_ecod_vs_zscore"]}
-    runtimes = dict(baseline.get("runtimes") or {})
-    if f1_scores:
-        # Bảng + biểu đồ Bar so sánh độ nhất quán của từng mô hình với nhãn giả Z-Score.
-        # F1 càng gần 1 càng trùng khớp; mô hình cao nhất là ứng viên đưa vào báo cáo chính.
-        st.subheader("So sánh F1-Score (mô hình đa biến vs nhãn giả Z-Score)")
-        order = ["ecod", "iforest", "cblof", "lof", "copod",  # 5 đơn
-                 "hybrid", "hybrid_kmeans_lof", "hybrid_iforest_copod"]  # 3 hybrid
-        names = {"ecod": "ECOD", "iforest": "Isolation Forest",
-                 "cblof": "CBLOF (KMeans)", "lof": "LOF (mật độ)",
-                 "copod": "COPOD (copula)",
-                 "hybrid": "HYBRID (KMeans+IForest)",
-                 "hybrid_kmeans_lof": "HYBRID (KMeans+LOF) *MỚI*",
-                 "hybrid_iforest_copod": "HYBRID (IForest+COPOD) *MỚI*"}
-        best = max(f1_scores, key=lambda k: float(f1_scores[k]))  # Tính trước để gắn badge 🏆 vào đúng dòng
-        rows = [{"Mô hình": names.get(k, k.upper()), "F1": round(float(v), 4),
-                 "Thời gian (s)": runtimes.get(k),
-                 "Xếp hạng": "🏆 Best Model" if k == best else ""}
-                for k, v in sorted(f1_scores.items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else 99)]
-        f1_df = pd.DataFrame(rows)
-        st.dataframe(f1_df, use_container_width=True)
-        # Biểu đồ chỉ vẽ TOP 4 mạnh nhất (sort F1 giảm dần) cho gọn slide;
-        # bảng trên vẫn giữ đủ 8 để báo cáo + biện luận (vd: LOF=0).
-        # Cột Best tô màu nổi bật để thấy ngay model thắng.
-        chart_df = f1_df.sort_values("F1", ascending=False).head(4).copy()
-        chart_df["Nhóm"] = chart_df["Mô hình"].apply(
-            lambda m: "🏆 Best Model" if m == names.get(best, best.upper()) else "Top 4")
-        fig_f1 = px.bar(chart_df, x="Mô hình", y="F1", color="Nhóm", range_y=[0, 1],
-                        title="Top 4 mô hình trùng khớp Z-Score nhất (bảng trên giữ đủ 8)")
-        st.plotly_chart(fig_f1, use_container_width=True)
-        best_runtime = runtimes.get(best)
-        runtime_txt = f", thời gian {best_runtime}s" if best_runtime is not None else ""
-        st.success(f"🏆 Best Model: **{names.get(best, best.upper())}** "
-                   f"(F1={float(f1_scores[best]):.4f}{runtime_txt})")
-        st.info(f"Mô hình nhất quán nhất với Z-Score: **{names.get(best, best.upper())}** "
-                f"(F1={float(f1_scores[best]):.4f}{runtime_txt}) — càng gần 1 càng trùng khớp.")
+    # ---- Thẻ mô hình cốt lõi duy nhất: HYBRID (IForest + COPOD) ----
+    # Đọc khối core_model (pipeline bản production); fallback dict 1 key / baseline cũ.
+    st.subheader("Mô hình Phát hiện Cốt lõi")
+    core = dict(baseline.get("core_model") or {})
+    f1_legacy = dict(baseline.get("f1_scores") or {})
+    core_f1 = core.get("f1", f1_legacy.get("hybrid_iforest_copod"))
+    core_rt = core.get("runtime_s", dict(baseline.get("runtimes") or {}).get("hybrid_iforest_copod"))
+    core_name = core.get("name", "HYBRID (IForest+COPOD)")
+    if core_f1 is not None:
+        st.success(f"**{core_name}** — F1 = **{float(core_f1):.4f}**"
+                   + (f", thời gian xử lý **{core_rt}s**" if core_rt is not None else ""))
+        m1, m2 = st.columns(2)
+        m1.metric("F1-Score (vs nhãn giả Z-Score)", f"{float(core_f1):.4f}")
+        m2.metric("Thời gian xử lý", f"{core_rt}s" if core_rt is not None else "—")
+        st.caption("Cơ chế kết hợp: **Isolation Forest** cô lập điểm dị biệt trên không gian "
+                   "hình học đa chiều + **COPOD** đo độ lệch phân phối đuôi bằng copula thực nghiệm "
+                   "(lý thuyết Copula thống kê). Hai họ trực giao nên ít tương quan sai số; "
+                   "điểm số min-max về [0,1] rồi lấy trung bình, cắt theo ngưỡng top-rate Z-Score.")
+    else:
+        st.caption("Chưa có kết quả mô hình (chạy pipeline bản mới để huấn luyện core model).")
+        # Tổng giờ chạy Spark (pipeline ghi từ lần chạy có bấm giờ; baseline cũ thiếu key -> fallback).
+        total_s = baseline.get("total_runtime_s")
+        total_hms = baseline.get("total_runtime_hms")
+        if total_s is not None:
+            st.info(f"⏱ Tổng thời gian chạy Spark: **{total_hms or str(total_s) + 's'}** "
+                    f"({float(total_s):,.1f}s) trên {total_req:,} dòng hợp lệ.")
+        else:
+            st.caption("⏱ Tổng thời gian chạy Spark: chưa rõ (chạy lại pipeline bản mới để đo).")
 
 # ------------------------- TAB 2: LIVE & FILE INSPECTOR -------------------------
 with tab2:
     inspector = LogInspector(BASELINE_PATH)  # Nạp 1 lần, tái dùng cho cả upload + test 1 dòng
+    st.caption("Quét realtime bằng 3 rule kế thừa từ mô hình cốt lõi **HYBRID (IForest+COPOD)**: "
+               "Z-Score lưu lượng / P99 tài nguyên / error_rate rà quét "
+               "(ngưỡng học từ batch Spark, xử lý bằng Python thuần — không qua Spark).")
 
     def _show_scan_result(alerts, summary):
         """Hiển thị chung cho cả 3 đường quét (demo nhỏ / demo LỚN / upload tay):

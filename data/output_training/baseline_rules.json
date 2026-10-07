@@ -1,0 +1,42 @@
+{
+  "mu": 39.55404865044985,
+  "sigma": 339.4770931071936,
+  "mean_bytes": 78802.81027424207,
+  "p50": 6789.0,
+  "p90": 174766.0,
+  "p99": 9997482.0,
+  "z_threshold": 3,
+  "error_rate_threshold": 0.5,
+  "f1_ecod_vs_zscore": 0.41994750656167984,
+  "f1_scores": {
+    "ecod": 0.41994750656167984,
+    "iforest": 0.15789473684210528,
+    "cblof": 0.41994750656167984,
+    "lof": 0.0,
+    "copod": 0.41994750656167984,
+    "hybrid": 0.675,
+    "hybrid_kmeans_lof": 0.7,
+    "hybrid_iforest_copod": 0.6125
+  },
+  "runtimes": {
+    "ecod": 0.561,
+    "iforest": 2.212,
+    "cblof": 2.833,
+    "lof": 4.903,
+    "copod": 0.311,
+    "kmeans_dist": 2.43,
+    "hybrid": 0.199,
+    "hybrid_kmeans_lof": 0.2,
+    "hybrid_iforest_copod": 0.202
+  },
+  "total_requests": 11870170,
+  "n_hosts": 300100,
+  "success_rate": 0.9532604840537245,
+  "total_records": 11870170,
+  "p50_bytes": 6789.0,
+  "p90_bytes": 174766.0,
+  "p99_bytes": 9997482.0,
+  "mu_requests": 39.55404865044985,
+  "sigma_requests": 339.4770931071936,
+  "threshold_z": 3.0
+}
