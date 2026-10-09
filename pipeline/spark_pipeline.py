@@ -3,10 +3,18 @@
 TẦNG 1 — BATCH PROCESSING (chạy Offline bằng PySpark).
 
 Chức năng: đọc log thô -> làm sạch -> tính các giải thuật thống kê
-(Mean, P50/P90/P99, Moving Average 3 ngày, Z-Score, so sánh 6 mô hình
+(Mean, P50/P90/P99, Moving Average 3 ngày, Z-Score, so sánh 8 mô hình
 ECOD + IForest + CBLOF + LOF + COPOD + 3 HYBRID(KMeans+IForest, KMeans+LOF, IForest+COPOD)
-bằng F1-Score và thời gian chạy)
+bằng F1-Score / Precision / Recall và thời gian chạy)
 -> xuất artifacts CSV + file ngưỡng chuẩn `baseline_rules.json`.
+
+ĐÁNH GIÁ (quan trọng, xem docstring của compare_models):
+  - Chuẩn: CẮT TOP-K cho CẢ 8 model bằng đúng tỉ lệ rate của nhãn giả Z-Score
+    -> mọi model dùng chung 1 ngưỡng, bảng F1 mới công bằng.
+  - Đường kiểu cũ (model đơn để pyod cắt ở contamination bị kẹp 0.001) vẫn được
+    xuất song song vào `f1_scores_contamination` để tái lập bảng cũ và đối chiếu.
+  - Ablation `f1_scores_ablate`: bỏ feature `total_requests` (chính là feature sinh
+    ra nhãn giả) để đo mức độ rò rỉ nhãn (label leakage).
 
 Cách chạy local (không cần Docker):
     spark-submit pipeline/spark_pipeline.py
@@ -77,6 +85,8 @@ def parse_args():
                    help='None (mặc định): KHÔNG ép trong code để tôn trọng flag --master của spark-submit '
                         '(config trong code luôn thắng flag submit nên không được hardcode local[*]). '
                         'Truyền tường minh để ép chế độ chạy, vd: "local[*]", "spark://spark-master:7077"')
+    p.add_argument("--no-ablate", action="store_true",
+                   help="Bỏ bước ablation (chạy lại 8 model trên 3 feature đã bỏ total_requests) để tiết kiệm thời gian")
     return p.parse_args()
 
 
@@ -225,8 +235,8 @@ def zscore_anomalies(df):
     return anomalies, mu, sigma
 
 
-def compare_models(df, anomalies_z, mu, sigma):
-    """4) TRÍCH XUẤT ĐẶC TRƯNG ĐA BIẾN + SO SÁNH 6 MÔ HÌNH, đo F1 và thời gian chạy.
+def compare_models(df, anomalies_z, ablate=True):
+    """4) TRÍCH XUẤT ĐẶC TRƯNG ĐA BIẾN + SO SÁNH 8 MÔ HÌNH, đo F1/Precision/Recall & runtime.
 
     - Vì log thô KHÔNG có nhãn thật (không ai gán sẵn "host này là tấn công"), ta dùng
       nhãn GIẢ (pseudo-ground-truth) từ Z-Score: host nào Z > 3 coi như "bất thường thật".
@@ -252,11 +262,34 @@ def compare_models(df, anomalies_z, mu, sigma):
         hybrid_iforest_copod (IForest + COPOD): cô lập + thống kê copula.
           Hai họ trực giao nên cộng hưởng mạnh, ít tương quan sai số.
       Fusion trung bình thay vì vote cứng AND/OR vốn giòn khi 1 model sai.
-    - F1 = 2*P*R/(P+R): trung bình điều hoà của Precision và Recall giữa mỗi model và nhãn giả.
-    - Runtime: đo bằng time.time() quanh từng fit_predict/fusion để chứng minh
+    - Runtime: đo bằng time.time() quanh từng fit/fusion để chứng minh
       model mạnh hơn đánh đổi thời gian tính (trả lời câu hỏi "sao job chạy lâu").
+
+    =========================================================================
+    CÁCH ĐO ĐƯỢC CHUẨN HÓA (điểm quan trọng nhất của bảng F1)
+    -------------------------------------------------------------------------
+    rate = tỉ lệ host bị Z-Score gắn cờ (vd 115/333.498 ≈ 0,0345%).
+
+    * CHUẨN MỚI (`f1_scores`): CẢ 8 model đều cắt top-k theo đúng `rate`
+      -> mỗi model gắn cờ đúng ~115 host = bằng đúng số host của nhãn giả.
+      Khi mọi model có cùng số cờ thì F1 đo đúng CHẤT LƯỢNG XẾP HẠNG.
+
+    * ĐƯỜNG KIỂU CŨ (`f1_scores_contamination`, giữ để tái lập bảng cũ):
+      5 model đơn để pyod tự cắt ở `contamination` bị KẸP xuống 0.001
+      (vì rate thật 0.000345 < 0.001) -> mỗi model gắn ~333 host = GẤP 3 lần 115.
+      Khi đó trần F1 của model đơn dù xếp hạng hoàn hảo cũng chỉ
+          F1_max = 2*115/(333+115) ≈ 0,5135
+      còn hybrid cắt top-k có trần ≈ 0,99.
+      => Bảng cũ nghiêng về hybrid là do NGƯỠNG CẮT, không hẳn do model đơn yếu.
+
+    * ABLATION (`f1_scores_ablate`, `ablate=True`): nhãn giả sinh từ `total_requests`
+      mà feature đó cũng nằm trong vector đầu vào -> model nào weight vào nó sẽ
+      "thắng sẵn" (label leakage). Chạy lần 2 với 3 feature CÒN LẠI để đo mức độ
+      rò rỉ: F1 còn cao nghĩa là 3 feature khác cũng tái hiện được nhãn.
+
+    * Precision/Recall xuất kèm F1 để trả lời "F1 thấp là do P hay do R".
+    =========================================================================
     """
-    from pyspark.sql.functions import approx_count_distinct  # noqa: F401 (giữ import tường minh cho dễ đọc)
 
     FEATURES = ["total_requests", "error_rate", "unique_endpoints", "avg_bytes"]
 
@@ -274,127 +307,181 @@ def compare_models(df, anomalies_z, mu, sigma):
     bad_hosts = anomalies_z.select("host").withColumn("true_label", F.lit(1))
     feats = feats.join(bad_hosts, on="host", how="left").fillna({"true_label": 0})
 
-    f1_scores = {}
-    runtimes = {}
+    # Kết quả cho 4 bộ đo (xem docstring): top-k / contamination kiểu cũ / ablation / P-R
+    f1_topk, f1_contam, f1_ablate = {}, {}, {}
+    precision_scores, recall_scores = {}, {}
+    runtimes, runtimes_ablate = {}, {}
     try:
         # toPandas() đòi pandas trên driver — image Docker gốc KHÔNG có sẵn nên phải nằm
         # trong try cùng với các import dưới. Sập ở đây là bình thường, pipeline vẫn chạy tiếp.
-        pdf = feats.toPandas()  # Chỉ collect bảng host (vài trăm nghìn dòng là cùng) — nhẹ hơn nhiều so với 11.8M dòng log
-        # Chuẩn hoá vì 4 đặc trưng có thang đo khác nhau
-        # (request đếm bằng nghìn, error_rate chỉ 0..1 — không scale thì model bị lệch).
         import math
         import time
         from sklearn.preprocessing import StandardScaler
         from sklearn.cluster import KMeans
-        from sklearn.metrics import f1_score
+        from sklearn.metrics import f1_score, precision_score, recall_score
         from pyod.models.ecod import ECOD
         from pyod.models.iforest import IForest
         from pyod.models.cblof import CBLOF
         from pyod.models.lof import LOF
         from pyod.models.copod import COPOD
 
-        X = pdf[FEATURES].fillna(0).to_numpy(dtype=float)
-        Xs = StandardScaler().fit_transform(X)
+        # Chỉ collect bảng host (vài trăm nghìn dòng là cùng) — nhẹ hơn nhiều so với 11.8M dòng log
+        pdf = feats.toPandas()
+        n = len(pdf)
+        if n == 0:
+            return feats, {}, {}, {}, {}, {}, {}, {}
         y_true = pdf["true_label"].to_numpy(dtype=int)
 
-        # contamination cho pyod PHẢI là float (bản cũ dùng "auto" chỉ hợp lệ với
-        # sklearn IsolationForest cũ; pyod 2.1 gọi contamination.eval() nên chuỗi
-        # gây AttributeError). Dùng tỉ lệ bất thường quan sát từ nhãn giả Z-Score
-        # để 5 model + 3 hybrid so sánh công bằng cùng một ngưỡng kỳ vọng.
-        # Kẹp [0.001, 0.4]: đủ nhỏ để không gắn cờ tràn lan, đủ lớn để pyod không
-        # suy biến khi rate ~ 0.0003 (115/333k host như log thật).
-        rate_observed = float(sum(y_true)) / len(y_true) if len(y_true) else 0.01
-        contamination = max(0.001, min(0.4, rate_observed if rate_observed > 0 else 0.01))
+        # Chuẩn hoá vì 4 đặc trưng có thang đo khác nhau
+        # (request đếm bằng nghìn, error_rate chỉ 0..1 — không scale thì model bị lệch).
+        Xs = StandardScaler().fit_transform(pdf[FEATURES].fillna(0).to_numpy(dtype=float))
 
-        # ---- 5 model đơn: cùng contamination float, fit() + .labels_ (fit_predict đã deprecated ở pyod 2.x) ----
-        models = {
-            "ecod": ECOD(contamination=contamination),
-            # random_state cố định để chạy lại ra cùng kết quả (tái lập được cho báo cáo)
-            "iforest": IForest(n_estimators=100, contamination=contamination, random_state=42),
-            "cblof": CBLOF(n_clusters=8, contamination=contamination, random_state=42),
-            # LOF: mật độ cục bộ, n_neighbors=20 là default chuẩn pyod/sklearn
-            "lof": LOF(n_neighbors=20, contamination=contamination),
-            # COPOD: không tham số, không cần random_state
-            "copod": COPOD(contamination=contamination),
-        }
-        fitted = {}
-        for name, model in models.items():
-            t0 = time.time()
-            model.fit(Xs)
-            pdf[name + "_label"] = [int(v) for v in list(model.labels_)]
-            dt = time.time() - t0
-            runtimes[name] = round(dt, 3)
-            fitted[name] = model
-            f1_scores[name] = float(f1_score(y_true, pdf[name + "_label"], zero_division=0))
-            print(f"[{name.upper()}] F1(vs Z-Score pseudo-label) = {f1_scores[name]:.4f} | {dt:.2f}s")
+        # ---- rate: NGƯỠNG DÙNG CHUNG cho CẢ 8 model (cắt top-k) ----
+        rate = max(float(y_true.sum()) / n, 1.0 / n)
+        n_flag = max(1, math.ceil(rate * n))
+        print(f"[EVAL] nhãn giả Z-Score: {int(y_true.sum())}/{n} host = {rate:.6%} "
+              f"-> top-k mỗi model = {n_flag} cờ")
+
+        # contamination CHỈ còn dùng cho đường kiểu cũ: pyod tự cắt ở percentile
+        # (1-contamination) của decision_scores_.
+        # Kẹp [0.001, 0.4] vì pyod không chịu rate ~0.0003 (115/333k host):
+        # hệ quả là mỗi model đơn gắn ~333 cờ (gấp 3 lần 115) — xem docstring.
+        contamination = max(0.001, min(0.4, rate if rate > 0 else 0.01))
 
         def _minmax(a):
             """Chuẩn hoá mảng về [0,1] (cao = càng bất thường); mảng hằng -> toàn 0 để khỏi chia cho 0."""
             lo, hi = float(min(a)), float(max(a))
             return [(v - lo) / (hi - lo) for v in a] if hi > lo else [0.0] * len(a)
 
-        def _fuse_and_cut(score_a, score_b, label_name):
-            """Fusion trung bình 2 điểm đã min-max + ngưỡng top-rate theo Z-Score.
+        def _topk(scores, rate_):
+            """Gắn cờ đúng k = ceil(rate*n) host có điểm cao nhất (điểm hoà bằng cutoff cũng dính).
 
-            - Ngưỡng cắt = tỉ lệ bất thường quan sát từ Z-Score (vd: Z bắt 5% host
-              thì hybrid cũng lấy top 5% điểm cao nhất) — luôn có ít nhất 1 host
-              bị gắn cờ để tránh bảng rỗng.
-            - Công thức: k = ceil(rate*n) host điểm cao nhất;
-              cutoff = phần tử đứng thứ (n-k) sau khi sort tăng dần.
-              (Bản đầu dùng int(n*(1-rate))-1 bị lệch 1 khiến gắn cờ thừa.)
+            Công thức: cutoff = phần tử đứng thứ (n-k) sau khi sort tăng dần.
+            (Bản đầu dùng int(n*(1-rate))-1 bị lệch 1 khiến gắn cờ thừa.)
             """
+            if not scores:
+                return []
+            k = max(1, math.ceil(rate_ * len(scores)))
+            cutoff = sorted(scores)[len(scores) - k]
+            return [1 if s >= cutoff else 0 for s in scores]
+
+        def _metrics(labels):
+            """Trả (F1, Precision, Recall) giữa labels và nhãn giả Z-Score."""
+            p = float(precision_score(y_true, labels, zero_division=0))
+            r = float(recall_score(y_true, labels, zero_division=0))
+            f = float(f1_score(y_true, labels, zero_division=0))
+            return f, p, r
+
+        def _fit_singles(X, write_cols):
+            """Fit 5 model đơn trên ma trận ĐÃ scale rồi cắt top-k.
+
+            - write_cols=True (bộ chính): ghi `*_label` (đường pyod contamination kiểu cũ)
+              và `*_label_topk` (đường top-k công bằng) vào pdf để ghi CSV.
+            - Trả (điểm số theo host, {f1 top-k}, {f1 contamination}, {runtime}).
+            """
+            factories = {
+                "ecod": lambda: ECOD(contamination=contamination),
+                # random_state cố định để chạy lại ra cùng kết quả (tái lập được cho báo cáo)
+                "iforest": lambda: IForest(n_estimators=100, contamination=contamination, random_state=42),
+                "cblof": lambda: CBLOF(n_clusters=8, contamination=contamination, random_state=42),
+                # LOF: mật độ cục bộ, n_neighbors=20 là default chuẩn pyod/sklearn
+                "lof": lambda: LOF(n_neighbors=20, contamination=contamination),
+                # COPOD: không tham số, không cần random_state
+                "copod": lambda: COPOD(contamination=contamination),
+            }
+            scores, f1t, f1c, rt = {}, {}, {}, {}
+            for name, ctor in factories.items():
+                t0 = time.time()
+                model = ctor()
+                model.fit(X)  # fit() + .labels_ (fit_predict đã deprecated ở pyod 2.x)
+                dt = time.time() - t0
+                rt[name] = round(dt, 3)
+                # IForest/ECOD/COPOD/...: decision_scores_ càng cao càng bất thường — dùng trực tiếp,
+                # KHÔNG đảo dấu (chỉ khi dùng sklearn score_samples gốc mới phải lấy âm).
+                sc = [float(v) for v in model.decision_scores_]
+                scores[name] = sc
+                labels_topk = _topk(sc, rate)
+                labels_contam = [int(v) for v in list(model.labels_)]
+                f1t[name], _, _ = _metrics(labels_topk)
+                f1c[name], _, _ = _metrics(labels_contam)
+                if write_cols:
+                    pdf[name + "_label"] = labels_contam
+                    pdf[name + "_label_topk"] = labels_topk
+                print(f"[{name.upper()}] F1(top-k={n_flag} cờ) = {f1t[name]:.4f} | "
+                      f"F1(contamination={contamination}) = {f1c[name]:.4f} | {dt:.2f}s")
+            return scores, f1t, f1c, rt
+
+        def _eval_hybrids(scores, X, write_cols, rt_out):
+            """Fusion trung bình 2 điểm đã min-max rồi cắt top-k (bước tính toán — không đo thời gian fit)."""
+            # KMeans: khoảng cách tới centroid gần nhất (xa = bất thường toàn cục).
             t0 = time.time()
-            fused = [0.5 * a + 0.5 * b for a, b in zip(_minmax(score_a), _minmax(score_b))]
-            rate = max(float(sum(y_true)) / len(y_true), 1.0 / len(y_true))
-            n = len(fused)
-            k = max(1, math.ceil(rate * n))
-            cutoff = sorted(fused)[n - k]
-            labels = [1 if s >= cutoff else 0 for s in fused]
-            dt = time.time() - t0
-            f1 = float(f1_score(y_true, labels, zero_division=0))
-            return labels, f1, dt, rate
+            n_clusters = max(2, min(8, n))  # Kẹp số cụm: đủ chia nhóm hành vi, không vượt số host
+            km_dist = KMeans(n_clusters=n_clusters, n_init=10, random_state=42).fit(X).transform(X).min(axis=1)
+            kmeans_dt = round(time.time() - t0, 3)
+            pairs = {
+                # Baseline cũ giữ lại để so sánh công bằng với 2 hybrid mới.
+                "hybrid": (list(km_dist), scores["iforest"], f"KMeans k={n_clusters} + IForest"),
+                # MỚI 1 (KMeans + Mới): cụm toàn cục + mật độ cục bộ.
+                "hybrid_kmeans_lof": (list(km_dist), scores["lof"], f"KMeans k={n_clusters} + LOF"),
+                # MỚI 2 (Isolation + Mới): cô lập + thống kê copula hiện đại.
+                "hybrid_iforest_copod": (scores["iforest"], scores["copod"], "IForest + COPOD"),
+            }
+            out = {}
+            for hname, (sa, sb, desc) in pairs.items():
+                t0 = time.time()
+                fused = [0.5 * a + 0.5 * b for a, b in zip(_minmax(sa), _minmax(sb))]
+                labels = _topk(fused, rate)  # ngưỡng top-rate theo Z-Score — luôn có >= 1 host bị cờ
+                dt = time.time() - t0
+                if write_cols:
+                    pdf[hname + "_label"] = labels
+                f, p_, r_ = _metrics(labels)
+                rt_out[hname] = round(dt, 3)
+                out[hname] = (f, p_, r_, dt, desc)
+            return out, kmeans_dt
 
-        # ---- Điểm số thô cho fusion (tái dùng model đã fit, khỏi fit lại IForest) ----
-        # KMeans: khoảng cách tới centroid gần nhất (xa = bất thường toàn cục).
-        t0 = time.time()
-        n_clusters = max(2, min(8, len(pdf)))  # Kẹp số cụm: đủ chia nhóm hành vi, không vượt số host
-        km_dist = KMeans(n_clusters=n_clusters, n_init=10, random_state=42).fit(Xs).transform(Xs).min(axis=1)
-        runtimes["kmeans_dist"] = round(time.time() - t0, 3)
-        # IForest (pyod): decision_scores_ càng cao càng bất thường — dùng trực tiếp,
-        # KHÔNG đảo dấu (chỉ khi dùng sklearn score_samples gốc mới phải lấy âm).
-        iso_score = list(fitted["iforest"].decision_scores_)
-        # LOF: decision_scores_ của pyod (cao = càng thưa so với láng giềng).
-        lof_score = list(fitted["lof"].decision_scores_)
-        # COPOD: decision_scores_ (cao = càng lệch copula thực nghiệm).
-        copod_score = list(fitted["copod"].decision_scores_)
+        # ---- BỘ CHÍNH: 4 feature, 8 model, cắt top-k ----
+        scores, f1_topk, f1_contam, rt = _fit_singles(Xs, write_cols=True)
+        runtimes.update(rt)
+        hybrids_out, kmeans_dt = _eval_hybrids(scores, Xs, write_cols=True, rt_out=runtimes)
+        runtimes["kmeans_dist"] = kmeans_dt
+        for hname, (f, p_, r_, dt, desc) in hybrids_out.items():
+            f1_topk[hname] = f
+            precision_scores[hname] = p_
+            recall_scores[hname] = r_
+            # Hybrid NGAY TỪ ĐẦU đã cắt top-rate theo Z-Score (giống chuẩn mới),
+            # nên giá trị kiểu cũ == giá trị top-k -> tái lập đúng bảng cũ.
+            f1_contam[hname] = f
+            print(f"[{hname.upper()}] F1(top-k={n_flag} cờ) = {f:.4f} P = {p_:.4f} R = {r_:.4f} "
+                  f"({desc}, ngưỡng top {rate:.4%}) | {dt:.2f}s")
 
-        # ---- 3 HYBRID: cùng công thức fusion, khác cặp bổ trợ ----
-        hybrids = {
-            # Baseline cũ giữ lại để so sánh công bằng với 2 hybrid mới.
-            "hybrid": (list(km_dist), list(iso_score),
-                       f"KMeans k={n_clusters} + IForest"),
-            # MỚI 1 (KMeans + Mới): cụm toàn cục + mật độ cục bộ.
-            "hybrid_kmeans_lof": (list(km_dist), list(lof_score),
-                                  f"KMeans k={n_clusters} + LOF"),
-            # MỚI 2 (Isolation + Mới): cô lập + thống kê copula hiện đại.
-            "hybrid_iforest_copod": (list(iso_score), list(copod_score),
-                                     "IForest + COPOD"),
-        }
-        for hname, (sa, sb, desc) in hybrids.items():
-            labels, f1, dt, rate = _fuse_and_cut(sa, sb, hname)
-            pdf[hname + "_label"] = labels
-            f1_scores[hname] = f1
-            runtimes[hname] = round(dt, 3)
-            print(f"[{hname.upper()}] F1(vs Z-Score pseudo-label) = {f1:.4f} "
-                  f"({desc}, ngưỡng top {rate:.1%}) | {dt:.2f}s")
+        # Precision/Recall của 5 model đơn theo chuẩn top-k (hybrid đã ghi ở trên)
+        for name in ("ecod", "iforest", "cblof", "lof", "copod"):
+            labels_topk = _topk(scores[name], rate)
+            _, precision_scores[name], recall_scores[name] = _metrics(labels_topk)
+
+        # ---- ABLATION: bỏ total_requests (feature sinh nhãn) để đo label leakage ----
+        if ablate:
+            FEATURES_ABLATE = ["error_rate", "unique_endpoints", "avg_bytes"]
+            print("[ABLATION] bỏ feature `total_requests` -> chạy lại 8 model trên 3 feature còn lại")
+            Xa = StandardScaler().fit_transform(pdf[FEATURES_ABLATE].fillna(0).to_numpy(dtype=float))
+            scores_a, f1_ablate, _, rt_a = _fit_singles(Xa, write_cols=False)
+            runtimes_ablate.update(rt_a)
+            hy_a, kmeans_dt_a = _eval_hybrids(scores_a, Xa, write_cols=False, rt_out=runtimes_ablate)
+            runtimes_ablate["kmeans_dist"] = kmeans_dt_a
+            for hname, (f, p_, r_, dt, desc) in hy_a.items():
+                f1_ablate[hname] = f
+            print("[ABLATION] " + " ".join(f"{k.upper()}={v:.4f}" for k, v in sorted(f1_ablate.items())))
 
         # Trả về DataFrame Spark để ghi CSV (chuyển ngược từ pandas sang Spark cho đồng nhất)
-        return df.sparkSession.createDataFrame(pdf), f1_scores, runtimes
+        return (df.sparkSession.createDataFrame(pdf),
+                f1_topk, f1_contam, f1_ablate,
+                precision_scores, recall_scores,
+                runtimes, runtimes_ablate)
     except ImportError as e:
         # Thiếu pandas/pyod/sklearn (đúng tình trạng image Docker gốc): bỏ qua so sánh model nhưng
         # VẪN TRẢ bảng features Spark nguyên thủy để pipeline ghi CSV + baseline bình thường.
         print(f"[MODELS] Bỏ qua (thiếu thư viện: {e}). Muốn F1-Score: pip install pandas pyod scikit-learn rồi chạy lại.")
-        return feats, {}, {}
+        return feats, {}, {}, {}, {}, {}, {}, {}
 
 
 def write_single_csv(df, path):
@@ -438,7 +525,10 @@ def main():
         desc = descriptive_stats(df)          # Mean, P50/P90/P99 của bytes
         daily = daily_traffic(df)             # Requests theo ngày + MA3
         anomalies, mu, sigma = zscore_anomalies(df)  # Z-Score theo host
-        host_models, f1_scores, runtimes = compare_models(df, anomalies, mu, sigma)  # 5 đơn + 3 hybrid + timing
+        # 8 model (5 đơn + 3 hybrid): F1 top-k công bằng + đường contamination kiểu cũ + ablation
+        (host_models, f1_topk, f1_contam, f1_ablate,
+         precision_scores, recall_scores, runtimes, runtimes_ablate) = compare_models(
+             df, anomalies, ablate=not args.no_ablate)
 
         # ---- XUẤT ARTIFACTS: 3 file CSV tóm tắt ----
         write_single_csv(daily, os.path.join(args.output, "daily_traffic.csv"))
@@ -456,9 +546,20 @@ def main():
             "p50": desc["p50"], "p90": desc["p90"], "p99": desc["p99"],  # Phân vị dung lượng
             "z_threshold": 3,                                # Ngưỡng Z-Score gắn cờ Traffic cao
             "error_rate_threshold": 0.5,                     # Ngưỡng error_rate gắn cờ nghi Scanner
-            "f1_ecod_vs_zscore": f1_scores.get("ecod"),  # Giữ key cũ để dashboard cũ vẫn đọc được
-            "f1_scores": f1_scores,                     # F1 cả 8 key: 5 đơn + 3 hybrid
+            "f1_ecod_vs_zscore": f1_topk.get("ecod"),        # Giữ key cũ để dashboard cũ vẫn đọc được
+            # ---- 4 bộ kết quả mô hình (cùng 8 key: 5 đơn + 3 hybrid) ----
+            "f1_scores": f1_topk,            # CHUẨN MỚI: cùng cắt top-k với nhãn giả -> so sánh công bằng
+            "f1_scores_contamination": f1_contam,  # Bảng kiểu cũ: model đơn kẹp contamination=0.001 (~333 cờ)
+            "f1_scores_ablate": f1_ablate,   # Ablation: bỏ feature total_requests (chính feature sinh nhãn)
+            "precision_scores": precision_scores,  # Precision theo chuẩn top-k
+            "recall_scores": recall_scores,        # Recall theo chuẩn top-k
+            "eval_cutoff": "top-k",
+            "eval_note": "f1_scores = top-k dùng chung tỉ lệ rate của nhãn giả Z-Score (công bằng cho cả 8 model); "
+                         "f1_scores_contamination = đường cũ, model đơn để pyod cắt ở contamination bị kẹp 0.001 "
+                         "nên gắn ~3x số cờ -> trần F1 chỉ ~0.51; f1_scores_ablate = bỏ feature total_requests "
+                         "để đo label leakage.",
             "runtimes": runtimes,                        # Thời gian chạy (giây) từng model/fusion
+            "runtimes_ablate": runtimes_ablate,          # Thời gian chạy lần ablation
             "total_requests": total, "n_hosts": n_hosts,     # Quy mô dữ liệu lịch sử
             "success_rate": success_rate,                    # Tỉ lệ response < 400 (KPI dashboard)
             "total_records": total,                           # Alias tương thích script Docker

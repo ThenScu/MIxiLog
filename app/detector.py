@@ -8,13 +8,21 @@
 """
 
 import json
+import math
 import os
 import re
 
-# --- Regex bóc tách 1 dòng log (giải thích chi tiết từng group trong spark_pipeline.py) ---
-# Dùng chung 1 pattern cho cả 2 định dạng: NASA Common Log và E-commerce Combined Log,
-# vì phần mở rộng của Combined Log chỉ nối thêm ở cuối dòng nên regex vẫn khớp.
-LOG_PATTERN = re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+) \S+" (\d{3}) (\S+)')
+# --- Regex bóc tách 1 dòng log ---
+# DÙNG CHUNG 1 pattern với spark_pipeline.py (LOG_PATTERN ở đó) để 2 tầng parse ra
+# CÙNG KẾT QUẢ. Pattern chịu-bẩn: request thiếu method/resource/protocol
+# (vd NASA: `"GET /ksc.html" 200 7280`) vẫn khớp với group 4/5 rỗng thay vì rớt dòng.
+# (Bug cũ: pattern cũ bắt buộc `"method resource protocol"` làm DETECTOR BỎ SILENT
+#  2.603 dòng NASA mà Spark vẫn đọc được -> Z-Score / error_rate bị thấp hơn thực tế.)
+# Kết hợp được NASA Common Log lẫn E-commerce Combined Log vì phần mở rộng của
+# Combined chỉ nối thêm ở cuối dòng (không neo `$`).
+#   group 1 = host | 2 = timestamp | 3 = method | 4 = resource | 5 = protocol (bỏ qua)
+#   group 6 = status (3 chữ số) | 7 = bytes
+LOG_PATTERN = re.compile(r'^(\S+)\s+\S+\s+\S+\s+\[([^\]]+)\]\s+"(\S+)\s*(\S*)\s*(\S*)"\s+(\d{3})\s+(\S+)')
 
 # --- Ngưỡng mặc định khi chưa có baseline_rules.json (để demo / chạy thử vẫn mượt) ---
 DEFAULT_BASELINE = {
@@ -54,7 +62,7 @@ class LogInspector:
         m = LOG_PATTERN.match(line.strip())
         if not m:
             return None
-        host, ts_raw, method, resource, status_raw, bytes_raw = m.groups()
+        host, ts_raw, method, resource, _proto, status_raw, bytes_raw = m.groups()
         # bytes "-" (vd: response 304) nghĩa là không có body -> quy về 0 để so sánh số học được
         try:
             status = int(status_raw)
@@ -62,7 +70,8 @@ class LogInspector:
             return None
         nbytes = 0 if bytes_raw == "-" else int(bytes_raw) if bytes_raw.isdigit() else 0
         return {"host": host, "timestamp": ts_raw, "method": method,
-                "resource": resource, "status": status, "bytes": nbytes,
+                "resource": resource or "-",  # dòng hỏng thiếu resource -> gộp chung 1 endpoint "-"
+                "status": status, "bytes": nbytes,
                 "is_error": status >= 400}  # Response 4xx/5xx coi là lỗi (client/server error)
 
     # ------------------------------------------------------------------
@@ -89,31 +98,43 @@ class LogInspector:
         return {"parsed": parsed, "flags": flags}
 
     # ------------------------------------------------------------------
-    def check_file(self, lines):
+    def check_file(self, lines, z_source="baseline"):
         """Kiểm tra HÀNG LOẠT dòng log (file upload). Gom theo host rồi áp cả 3 rule.
 
-        Công thức Z-Score dùng lại đúng ngưỡng học từ lịch sử:
-            Z = (số request của host trong file - mu) / sigma, gắn cờ nếu Z > 3.
+        - z_source="baseline" (mặc định): dùng mu/sigma HỌC TỪ DỮ LIỆU LỊCH SỬ
+          (11,9 triệu dòng / ~35 ngày) -> giữ nguyên kết quả demo đã verify.
+        - z_source="local": dùng mu/sigma TÍNH TỪ CHÍNH FILE này upload lên.
+          Dùng khi file không cùng thang thời gian với baseline (baseline được tính
+          trên toàn bộ lịch sử nên số request/host của 1 file ngắn sẽ lệch_bias).
+
+        Công thức: Z = (số request của host - mu) / sigma, gắn cờ nếu Z > z_threshold.
 
         Trả về tuple (alerts, summary):
-        - alerts: list host vi phạm (như cũ) — host nguy hiểm nhất (Z cao nhất) lên đầu.
-        - summary: dict {"total_hosts", "n_alert", "n_clean", "top_clean"} với top_clean
-          là 10 host SẠCH (không vi phạm rule nào), sort requests giảm dần.
+        - alerts: list host vi phạm, host nguy hiểm nhất (Z cao nhất) lên đầu.
+          Mỗi dòng có `z_score` (ngưỡng ĐANG DÙNG) + `z_hist` (baseline) + `z_local` (file).
+        - summary: {"total_hosts", "n_alert", "n_clean", "top_clean",
+                    "n_lines", "n_dropped", "z_source", "mu", "sigma"}
+          - n_lines: số dòng có dữ liệu; n_dropped: số dòng không parse được
+            (cần báo ra vì 1 dòng rớt = mất 1 lượt đếm request).
         """
-        mu = float(self.baseline.get("mu", 0.0))
-        sigma = float(self.baseline.get("sigma", 1.0)) or 1.0  # Tránh chia cho 0
+        mu_hist = float(self.baseline.get("mu", 0.0))
+        sigma_hist = float(self.baseline.get("sigma", 1.0)) or 1.0  # Tránh chia cho 0
         z_thr = float(self.baseline.get("z_threshold", 3))
         err_thr = float(self.baseline.get("error_rate_threshold", 0.5))
         p99 = float(self.baseline.get("p99", float("inf")))
 
         # Gom thống kê theo host: đếm request, đếm lỗi, bytes lớn nhất, tập endpoint
         per_host = {}
+        n_lines = 0     # dòng parse được (đã bỏ dòng trống)
+        n_dropped = 0   # dòng KHÔNG parse được (regex không khớp) — phải báo cho user
         for line in lines:
             if not line.strip():
                 continue  # Bỏ qua dòng trống trong file upload
             p = self.parse_line(line)
             if p is None:
+                n_dropped += 1
                 continue  # Bỏ qua dòng sai format, không để 1 dòng hỏng làm hỏng cả file
+            n_lines += 1
             h = per_host.setdefault(p["host"], {"requests": 0, "errors": 0, "max_bytes": 0,
                                                 "endpoints": set(), "samples": []})
             h["requests"] += 1
@@ -123,12 +144,25 @@ class LogInspector:
             if len(h["samples"]) < 3:
                 h["samples"].append(line.strip()[:120])  # Giữ vài dòng mẫu để hiển thị
 
+        # mu/sigma TÍNH TỪ FILE (dùng cho z_source="local" và luôn hiển thị để đối chiếu)
+        reqs = [h["requests"] for h in per_host.values()]
+        if len(reqs) >= 2:
+            mu_loc = sum(reqs) / len(reqs)
+            sigma_loc = math.sqrt(sum((r - mu_loc) ** 2 for r in reqs) / (len(reqs) - 1))
+        else:
+            mu_loc, sigma_loc = 0.0, 1.0
+        sigma_loc = sigma_loc if sigma_loc > 0 else 1.0
+        use_local = (z_source == "local")
+        mu, sigma = (mu_loc, sigma_loc) if use_local else (mu_hist, sigma_hist)
+
         # Áp 3 rule trên mỗi host đã gom
         alerts = []
         clean = []
         for host, h in per_host.items():
             error_rate = h["errors"] / h["requests"] if h["requests"] else 0.0
-            z = (h["requests"] - mu) / sigma
+            z_hist = (h["requests"] - mu_hist) / sigma_hist   # ngưỡng từ baseline lịch sử
+            z_local = (h["requests"] - mu_loc) / sigma_loc    # ngưỡng tính từ chính file này
+            z = (h["requests"] - mu) / sigma                  # ngưỡng ĐANG DÙNG (theo z_source)
             flags = []
             # Rule 1 — Traffic cao: số request vượt xa mặt bằng chung (Z > 3)
             if z > z_thr:
@@ -139,22 +173,24 @@ class LogInspector:
             # Rule 3 — Nghi scanner: hơn 50% request trả về lỗi (thử sai đường dẫn / lỗ hổng)
             if error_rate > err_thr:
                 flags.append(f"Nghi vấn scanner (error_rate={error_rate:.0%} > {err_thr:.0%})")
+            row = {"host": host, "requests": h["requests"],
+                   "z_score": round(z, 2), "z_hist": round(z_hist, 2), "z_local": round(z_local, 2),
+                   "error_rate": round(error_rate, 3),
+                   "max_bytes": h["max_bytes"],
+                   "unique_endpoints": len(h["endpoints"])}
             if flags:
-                alerts.append({"host": host, "requests": h["requests"],
-                               "z_score": round(z, 2), "error_rate": round(error_rate, 3),
-                               "max_bytes": h["max_bytes"],
-                               "unique_endpoints": len(h["endpoints"]),
-                               "flags": "; ".join(flags)})
+                row["flags"] = "; ".join(flags)
+                alerts.append(row)
             else:
                 # Host sạch: giữ lại để đối chứng với bảng vi phạm
-                clean.append({"host": host, "requests": h["requests"],
-                              "z_score": round(z, 2), "error_rate": round(error_rate, 3),
-                              "max_bytes": h["max_bytes"],
-                              "unique_endpoints": len(h["endpoints"])})
+                clean.append(row)
         # Sắp xếp host nguy hiểm nhất (Z cao nhất) lên đầu bảng
         alerts.sort(key=lambda r: r["z_score"], reverse=True)
         # Host sạch sort requests giảm dần (host "ồn ào" nhất mà vẫn sạch lên đầu)
         clean.sort(key=lambda r: r["requests"], reverse=True)
         summary = {"total_hosts": len(per_host), "n_alert": len(alerts),
-                   "n_clean": len(clean), "top_clean": clean[:10]}
+                   "n_clean": len(clean), "top_clean": clean[:10],
+                   "n_lines": n_lines, "n_dropped": n_dropped,
+                   "z_source": "local" if use_local else "baseline",
+                   "mu": round(mu, 3), "sigma": round(sigma, 3)}
         return alerts, summary

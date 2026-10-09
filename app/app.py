@@ -16,6 +16,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from demo_log_gen import ensure_demo_logs  # Tự sinh/giải nén file demo khi bản clone chưa có
 from detector import LogInspector  # Logic kiểm tra realtime/upload (chạy cùng thư mục app/)
 
 # --- Đường dẫn: tính từ vị trí file app.py để chạy từ đâu cũng đúng ---
@@ -68,6 +69,10 @@ def _read_spark_csv(name):
     return pd.read_csv(newest)
 
 
+# CACHE: mỗi tương tác Streamlit (bấm radio, chọn kỳ...) đều chạy lại toàn bộ script,
+# mà bảng host có ~333k dòng -> không cache thì mỗi click lại đọc lại 3 file CSV.
+# ttl=300s + nút "Tải lại dữ liệu" ở sidebar để lấy dữ liệu mới sau khi chạy pipeline.
+@st.cache_data(ttl=300, show_spinner="Đang tải dữ liệu Spark...")
 def load_daily():
     """Tải lưu lượng theo ngày. Mock: 30 ngày tăng dần + nhiễu, kèm MA3 tính sẵn."""
     df = _read_spark_csv("daily_traffic.csv")
@@ -82,6 +87,7 @@ def load_daily():
     return mock, True
 
 
+@st.cache_data(ttl=300, show_spinner="Đang tải dữ liệu Spark...")
 def load_anomalies():
     """Tải bảng host bất thường Z-Score. Mock: 5 IP mẫu."""
     df = _read_spark_csv("anomalies_zscore.csv")
@@ -96,6 +102,7 @@ def load_anomalies():
     ]), True
 
 
+@st.cache_data(ttl=300, show_spinner="Đang tải dữ liệu Spark...")
 def load_ecod():
     """Tải bảng đặc trưng ECOD. Mock: 5 host kèm nhãn và F1 mẫu."""
     df = _read_spark_csv("host_features_ecod.csv")
@@ -115,6 +122,7 @@ def load_ecod():
     ]), True
 
 
+@st.cache_data(ttl=300, show_spinner="Đang tải ngưỡng chuẩn...")
 def load_baseline():
     """Tải ngưỡng chuẩn. Fallback default khớp với detector.py khi chưa chạy pipeline."""
     if os.path.exists(BASELINE_PATH):
@@ -126,7 +134,9 @@ def load_baseline():
     return {"mu": 5.0, "sigma": 4.0, "mean_bytes": 8000.0, "p50": 3000.0,
             "p90": 20000.0, "p99": 50000.0, "z_threshold": 3,
             "error_rate_threshold": 0.5, "f1_ecod_vs_zscore": 0.87,
-            "f1_scores": {}, "runtimes": {},
+            "f1_scores": {}, "f1_scores_contamination": {}, "f1_scores_ablate": {},
+            "precision_scores": {}, "recall_scores": {},
+            "runtimes": {}, "runtimes_ablate": {},
             "total_requests": 1569898, "n_hosts": 1000, "success_rate": 0.92}, True
 
 
@@ -136,15 +146,39 @@ def load_baseline():
 st.set_page_config(page_title="Web Log Analytics", layout="wide")
 st.title("Phân tích Nhật ký Truy cập Máy chủ Web")
 
+# --- Sidebar: trạng thái nguồn dữ liệu + nút xóa cache ---
+with st.sidebar:
+    st.header("Nguồn dữ liệu")
+    if st.button("Tải lại dữ liệu (xóa cache)", use_container_width=True,
+                 help="Dùng sau khi chạy pipeline xong để lấy CSV/JSON mới nhất"):
+        st.cache_data.clear()
+        st.rerun()
+
 daily, daily_mock = load_daily()
 anomalies, anom_mock = load_anomalies()
 ecod_df, ecod_mock = load_ecod()
 baseline, base_mock = load_baseline()
 
-# Cảnh báo nhẹ (màu vàng) thay vì crash đỏ khi đang dùng dữ liệu demo
-if daily_mock or anom_mock or base_mock:
-    st.warning("Đang hiển thị DỮ LIỆU DEMO (chưa tìm thấy kết quả Spark). "
-               "Hãy chạy `spark-submit pipeline/spark_pipeline.py` để xem số liệu thật.")
+# Cảnh báo theo mức nghiêm trọng, thay vì crash đỏ khi đang dùng dữ liệu demo:
+# - Nếu baseline đã có THẬT mà 3 CSV chưa có -> KPI đầu trang (thật) sẽ LỆCH với
+#   bảng/biểu đồ (demo) trên cùng 1 màn hình -> phải báo đỏ để không presenting số sai.
+mocked = [name for name, m in (("daily_traffic.csv", daily_mock),
+                               ("anomalies_zscore.csv", anom_mock),
+                               ("host_features_ecod.csv", ecod_mock),
+                               ("baseline_rules.json", base_mock)) if m]
+if mocked:
+    missing = ", ".join(f"`{x}`" for x in mocked)
+    run_cmd = '`spark-submit pipeline/spark_pipeline.py --input "data/*.log" --output data/processed`'
+    if not base_mock:
+        st.error(
+            f"**Số liệu đang KHÔNG đồng nhất** — thiếu {missing}. "
+            "KPI đầu trang lấy từ `baseline_rules.json` (số THẬT) nhưng bảng & biểu đồ là DỮ LIỆU DEMO. "
+            f"Hãy chạy pipeline để đồng bộ: {run_cmd} rồi bấm **Tải lại dữ liệu** ở thanh bên."
+        )
+    else:
+        st.warning(
+            f"Đang hiển thị DỮ LIỆU DEMO cho {missing}. Chạy pipeline để xem số liệu thật: {run_cmd}"
+        )
 
 tab1, tab2 = st.tabs(["Báo cáo Thống kê Lịch sử", "Kiểm tra Phân tích Trực tiếp"])
 
@@ -216,15 +250,35 @@ with tab1:
                                 "unique_endpoints", "avg_bytes"] if c in clean_sample.columns]
             st.subheader("Mẫu host bình thường (điển hình, gần mu nhất)")
             st.dataframe(clean_sample[cols], use_container_width=True)
-    # Đọc dict f1_scores mới (8 key: 5 đơn + 3 hybrid); baseline cũ chỉ có key đơn ecod thì fallback về 1 dòng.
-    f1_scores = dict(baseline.get("f1_scores") or {})
+    # ---- Bảng so sánh 8 mô hình — 4 bộ đo (xem docstring spark_pipeline.compare_models) ----
+    # f1_scores              = CHUẨN MỚI: cả 8 model cùng cắt top-k -> so sánh công bằng
+    # f1_scores_contamination= đường kiểu cũ: model đơn kẹp contamination 0.001 (~3x số cờ)
+    # f1_scores_ablate       = bỏ feature total_requests (feature sinh nhãn) -> đo label leakage
+    # precision_scores / recall_scores = chi tiết của chuẩn top-k
+    def _clean(d):
+        """Bỏ key giá trị None (model chạy lỗi / Docker thiếu thư viện) khỏi dict."""
+        return {k: v for k, v in dict(d or {}).items() if v is not None}
+
+    f1_scores = _clean(baseline.get("f1_scores"))
     if not f1_scores and baseline.get("f1_ecod_vs_zscore") is not None:
         f1_scores = {"ecod": baseline["f1_ecod_vs_zscore"]}
+    f1_contam = _clean(baseline.get("f1_scores_contamination"))
+    f1_ablate = _clean(baseline.get("f1_scores_ablate"))
+    precisions = dict(baseline.get("precision_scores") or {})
+    recalls = dict(baseline.get("recall_scores") or {})
     runtimes = dict(baseline.get("runtimes") or {})
+
     if f1_scores:
         # Bảng + biểu đồ Bar so sánh độ nhất quán của từng mô hình với nhãn giả Z-Score.
-        # F1 càng gần 1 càng trùng khớp; mô hình cao nhất là ứng viên đưa vào báo cáo chính.
-        st.subheader("So sánh F1-Score (mô hình đa biến vs nhãn giả Z-Score)")
+        st.subheader("So sánh F1-Score (8 mô hình đa biến vs nhãn giả Z-Score)")
+        n_flag = len(anomalies)  # số cờ mà MỌI model đều phải cắt đúng bằng nhau
+        st.caption(
+            f"Chuẩn đo: mỗi model cắt đúng **top-{n_flag} host** điểm cao nhất "
+            f"(bằng đúng số host có Z > 3) -> cùng số cờ nên F1 phản ánh chất lượng XẾP HẠNG. "
+            f"Lưu ý: vì số cờ = số host thật nên Precision = Recall = F1 (đều bằng "
+            f"TP/{n_flag}) — đây là hệ quả tất yếu của top-k, không phải lỗi hiển thị. "
+            f"Cột *F1 (contamination kiểu cũ)* chỉ để đối chiếu với bảng trước đây."
+        )
         order = ["ecod", "iforest", "cblof", "lof", "copod",  # 5 đơn
                  "hybrid", "hybrid_kmeans_lof", "hybrid_iforest_copod"]  # 3 hybrid
         names = {"ecod": "ECOD", "iforest": "Isolation Forest",
@@ -233,28 +287,52 @@ with tab1:
                  "hybrid": "HYBRID (KMeans+IForest)",
                  "hybrid_kmeans_lof": "HYBRID (KMeans+LOF) *MỚI*",
                  "hybrid_iforest_copod": "HYBRID (IForest+COPOD) *MỚI*"}
-        best = max(f1_scores, key=lambda k: float(f1_scores[k]))  # Tính trước để gắn badge 🏆 vào đúng dòng
-        rows = [{"Mô hình": names.get(k, k.upper()), "F1": round(float(v), 4),
+
+        def _r(d, k):
+            v = d.get(k)
+            return None if v is None else round(float(v), 4)
+
+        # Tính trước để gắn badge 🏆 vào đúng dòng
+        best = max(f1_scores, key=lambda k: float(f1_scores[k]))
+        rows = [{"Mô hình": names.get(k, k.upper()),
+                 "F1 (top-k)": round(float(f1_scores[k]), 4),
+                 "Precision": _r(precisions, k),
+                 "Recall": _r(recalls, k),
+                 "F1 (bỏ total_requests)": _r(f1_ablate, k),
+                 "F1 (contamination kiểu cũ)": _r(f1_contam, k),
                  "Thời gian (s)": runtimes.get(k),
                  "Xếp hạng": "🏆 Best Model" if k == best else ""}
-                for k, v in sorted(f1_scores.items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else 99)]
+                for k in sorted(f1_scores,
+                                key=lambda kv: order.index(kv) if kv in order else 99)]
         f1_df = pd.DataFrame(rows)
         st.dataframe(f1_df, use_container_width=True)
         # Biểu đồ chỉ vẽ TOP 4 mạnh nhất (sort F1 giảm dần) cho gọn slide;
         # bảng trên vẫn giữ đủ 8 để báo cáo + biện luận (vd: LOF=0).
-        # Cột Best tô màu nổi bật để thấy ngay model thắng.
-        chart_df = f1_df.sort_values("F1", ascending=False).head(4).copy()
+        chart_df = f1_df.sort_values("F1 (top-k)", ascending=False).head(4).copy()
         chart_df["Nhóm"] = chart_df["Mô hình"].apply(
             lambda m: "🏆 Best Model" if m == names.get(best, best.upper()) else "Top 4")
-        fig_f1 = px.bar(chart_df, x="Mô hình", y="F1", color="Nhóm", range_y=[0, 1],
+        fig_f1 = px.bar(chart_df, x="Mô hình", y="F1 (top-k)", color="Nhóm", range_y=[0, 1],
                         title="Top 4 mô hình trùng khớp Z-Score nhất (bảng trên giữ đủ 8)")
         st.plotly_chart(fig_f1, use_container_width=True)
         best_runtime = runtimes.get(best)
         runtime_txt = f", thời gian {best_runtime}s" if best_runtime is not None else ""
         st.success(f"🏆 Best Model: **{names.get(best, best.upper())}** "
-                   f"(F1={float(f1_scores[best]):.4f}{runtime_txt})")
-        st.info(f"Mô hình nhất quán nhất với Z-Score: **{names.get(best, best.upper())}** "
-                f"(F1={float(f1_scores[best]):.4f}{runtime_txt}) — càng gần 1 càng trùng khớp.")
+                   f"(F1 top-k = {float(f1_scores[best]):.4f}{runtime_txt})")
+        if f1_ablate:
+            abl_best = max(f1_ablate, key=lambda k: float(f1_ablate[k]))
+            st.info(
+                f"**Ablation (chống label leakage):** bỏ feature `total_requests` — chính là feature "
+                f"sinh ra nhãn giả Z-Score — thì mô hình mạnh nhất là "
+                f"**{names.get(abl_best, abl_best.upper())}** (F1 = {float(f1_ablate[abl_best]):.4f}). "
+                "F1 vẫn còn cao nghĩa là 3 feature còn lại (`error_rate`, `unique_endpoints`, "
+                "`avg_bytes`) cũng tái hiện được nhãn, không chỉ dựa vào số request."
+            )
+        if f1_contam:
+            st.caption(
+                "⚠️ Cột *F1 (contamination kiểu cũ)* là bảng đã từng dùng: 5 model đơn để pyod tự cắt ở "
+                "contamination bị kẹp 0.001 nên mỗi model gắn ~3 lần số cờ của nhãn giả → trần F1 chỉ "
+                "≈ 0,51 trong khi hybrid cắt top-k có trần ≈ 0,99. Không dùng cột này để xếp hạng."
+            )
 
 # ------------------------- TAB 2: LIVE & FILE INSPECTOR -------------------------
 with tab2:
@@ -263,6 +341,19 @@ with tab2:
     def _show_scan_result(alerts, summary):
         """Hiển thị chung cho cả 3 đường quét (demo nhỏ / demo LỚN / upload tay):
         bảng vi phạm (nếu có) + counter và bảng mẫu host SẠCH để đối chứng."""
+        # Thông số của lần quét: dòng bị bỏ, nguồn ngưỡng Z đang dùng
+        n_lines = int(summary.get("n_lines", 0) or 0)
+        n_drop = int(summary.get("n_dropped", 0) or 0)
+        if n_drop:
+            st.warning(f"**{n_drop:,} / {n_lines:,} dòng không khớp regex** đã bị bỏ qua "
+                       "(dòng hỏng/thiếu trường) — các dòng này không được tính vào Z-Score.")
+        if n_lines:
+            src = summary.get("z_source")
+            src_txt = ("TÍNH TỪ CHÍNH FILE NÀY" if src == "local"
+                       else "baseline lịch sử (11,9 triệu dòng / ~35 ngày)")
+            st.caption(f"Đã quét **{n_lines:,} dòng** / **{summary.get('total_hosts', 0):,} host** "
+                       f"với ngưỡng Z = (requests − mu)/sigma, mu={summary.get('mu')}, "
+                       f"sigma={summary.get('sigma')} — nguồn: {src_txt}.")
         if alerts:
             st.error(f"Phát hiện {len(alerts)} host vi phạm!")
             st.dataframe(pd.DataFrame(alerts), use_container_width=True)
@@ -279,36 +370,50 @@ with tab2:
                 st.dataframe(pd.DataFrame(top_clean), use_container_width=True)
 
     st.subheader("Tải file log mới để quét cảnh báo")
-    # Nút demo 1 chạm: đọc sẵn data/demo_attack.log (3.507 dòng, 3 kịch bản tấn công)
+    # Chọn nguồn ngưỡng Z: mặc định baseline (đã verify số liệu trong báo cáo),
+    # đổi sang "tính từ file" khi file upload không cùng thang thời gian với lịch sử.
+    z_choice = st.radio("Nguồn ngưỡng Z-Score:", ["Baseline lịch sử", "Tính từ chính file này"],
+                        horizontal=True, key="z_source")
+    z_src = "local" if z_choice.startswith("Tính") else "baseline"
+    st.caption("Baseline = mu/sigma học từ toàn bộ lịch sử (công bằng giữa các lần quét, "
+               "là ngưỡng mặc định của báo cáo). Tính từ file = mu/sigma của chính file này "
+               "(hợp lý hơn khi file chỉ bao phủ vài phút/giờ chứ không phải 35 ngày).")
+
+    # Tự chuẩn bị file demo: bản clone mới không có file .log (bị .gitignore)
+    # -> tự sinh demo_attack.log và tự giải nén demo_attack_big.log từ zip.
+    demo_paths = ensure_demo_logs(BASE_DIR)
+
+    # Nút demo 1 chạm: data/demo/demo_attack.log (3.507 dòng, 3 kịch bản tấn công)
     # để khi thuyết trình chỉ cần bấm 1 nút là hiện ngay bảng 3 cảnh báo.
-    DEMO_ATTACK_PATH = os.path.join(BASE_DIR, "data", "demo_attack.log")
-    if os.path.exists(DEMO_ATTACK_PATH):
+    if demo_paths.get("small"):
         if st.button("Dùng ngay file demo_attack.log mẫu (3.507 dòng, 3 kịch bản tấn công)"):
-            with open(DEMO_ATTACK_PATH, encoding="utf-8", errors="ignore") as f:
+            with open(demo_paths["small"], encoding="utf-8", errors="ignore") as f:
                 demo_lines = f.read().splitlines()
-            st.write(f"Đã đọc **{len(demo_lines)}** dòng từ `data/demo_attack.log`, "
+            st.write(f"Đã đọc **{len(demo_lines)}** dòng từ `data/demo/demo_attack.log`, "
                      "đang kiểm tra theo 3 rule (Z-Score / P99 / Scanner)...")
-            demo_alerts, demo_summary = inspector.check_file(demo_lines)
+            demo_alerts, demo_summary = inspector.check_file(demo_lines, z_source=z_src)
             _show_scan_result(demo_alerts, demo_summary)
-    # Nút demo LỚN: data/demo_attack_big.log (~500k dòng, ~45MB) để test sức chịu
+    # Nút demo LỚN: data/demo/demo_attack_big.log (~500k dòng, ~45MB) để test sức chịu
     # của đường upload. Lưu ý demo: đường này xử lý bằng Python thuần (detector.py),
     # KHÔNG qua Apache Spark (Spark chỉ chạy offline qua spark-submit).
-    DEMO_BIG_PATH = os.path.join(BASE_DIR, "data", "demo_attack_big.log")
-    if os.path.exists(DEMO_BIG_PATH):
+    if demo_paths.get("big"):
         if st.button("Dùng file demo LỚN (~500.000 dòng, test sức chịu đường upload)"):
             with st.spinner("Đang quét ~500.000 dòng bằng Python (không qua Spark), chờ vài giây..."):
-                with open(DEMO_BIG_PATH, encoding="utf-8", errors="ignore") as f:
+                with open(demo_paths["big"], encoding="utf-8", errors="ignore") as f:
                     big_lines = f.read().splitlines()
-                big_alerts, big_summary = inspector.check_file(big_lines)
-            st.write(f"Đã quét **{len(big_lines)}** dòng từ `data/demo_attack_big.log` "
+                big_alerts, big_summary = inspector.check_file(big_lines, z_source=z_src)
+            st.write(f"Đã quét **{len(big_lines)}** dòng từ `data/demo/demo_attack_big.log` "
                      "theo 3 rule (Z-Score / P99 / Scanner)...")
             _show_scan_result(big_alerts, big_summary)
+    if not demo_paths.get("small") and not demo_paths.get("big"):
+        st.info("Thiếu file demo — bỏ `demo_attack_big.zip` vào `data/demo/` rồi tải lại trang.")
+
     uploaded = st.file_uploader("Hoặc chọn file .log / .txt khác (mỗi dòng 1 bản ghi log)", type=["log", "txt"])
     if uploaded is not None:
         # Đọc bytes -> decode từng dòng (errors="ignore" để 1 ký tự lạ không làm hỏng cả file)
         lines = uploaded.read().decode("utf-8", errors="ignore").splitlines()
         st.write(f"Đã đọc **{len(lines)}** dòng, đang kiểm tra theo 3 rule (Z-Score / P99 / Scanner)...")
-        alerts, summary = inspector.check_file(lines)
+        alerts, summary = inspector.check_file(lines, z_source=z_src)
         # Bảng cảnh báo các IP vi phạm ngay lập tức, host nguy hiểm nhất lên đầu + đối chứng host sạch
         _show_scan_result(alerts, summary)
 

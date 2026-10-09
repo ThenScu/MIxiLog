@@ -22,3 +22,6 @@ __pycache__/
 venv/
 .streamlit/
 *.egg-info/
+
+# --- Data thô không thuộc dự án (12.8MB, không dùng trong pipeline) ---
+data/client_hostname.csv
