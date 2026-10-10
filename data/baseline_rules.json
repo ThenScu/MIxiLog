@@ -1,0 +1,33 @@
+{
+  "mu": 30.309816165095903,
+  "sigma": 3452.479378800942,
+  "mean_bytes": 58381.238444880466,
+  "p50": 5904.0,
+  "p90": 84042.0,
+  "p99": 1081005252.0,
+  "z_threshold": 3,
+  "error_rate_threshold": 0.5,
+  "core_model": {
+    "name": "HYBRID (IForest+COPOD)",
+    "f1": 0.7361111111111112,
+    "runtime_s": 29.257
+  },
+  "f1_scores": {
+    "hybrid_iforest_copod": 0.7361111111111112
+  },
+  "runtimes": {
+    "hybrid_iforest_copod": 29.257
+  },
+  "total_requests": 94635066,
+  "n_hosts": 3122258,
+  "success_rate": 0.9186169215542155,
+  "total_records": 94635066,
+  "p50_bytes": 5904.0,
+  "p90_bytes": 84042.0,
+  "p99_bytes": 1081005252.0,
+  "mu_requests": 30.309816165095903,
+  "sigma_requests": 3452.479378800942,
+  "threshold_z": 3.0,
+  "total_runtime_s": 413.2,
+  "total_runtime_hms": "6p53s"
+}
