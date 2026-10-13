@@ -109,7 +109,13 @@ def build_spark(master=None):
     builder = (SparkSession.builder
                .appName("WebLogAnalytics")   # Tên job hiển thị trên Spark UI (Master :8080, local :4040)
                .config("spark.sql.shuffle.partitions", "8")  # Ít partition cho dữ liệu tóm tắt, chạy nhanh hơn default 200
-               .config("spark.sql.legacy.timeParserPolicy", "CORRECTED"))  # Parse timestamp sai format -> NULL thay vì crash job
+               .config("spark.sql.legacy.timeParserPolicy", "CORRECTED")  # Parse timestamp sai format -> NULL thay vì crash job
+               # Chịu tải lớn (total.log 105M dòng / ~3.4M host): nới task size + result size
+               # để createDataFrame(labels) và toPandas() không sập ở 128MB/1g mặc định.
+               # Vẫn tôn trọng --conf của spark-submit khi user ép tường minh? Không:
+               # config trong code thắng flag submit nên đặt mức vừa phải (256m/2g).
+               .config("spark.rpc.message.maxSize", "256")
+               .config("spark.driver.maxResultSize", "2g"))
     if master:
         builder = builder.master(master)  # Chỉ ép khi user yêu cầu rõ ràng
     try:
@@ -339,8 +345,23 @@ def core_model(df, anomalies_z, mu, sigma):
         print(f"[HYBRID_IFOREST_COPOD] F1(vs Z-Score pseudo-label) = {f1:.4f} "
               f"(IForest + COPOD, ngưỡng top {rate:.1%}) | {fit_time + dt_fuse:.2f}s")
 
-        # Trả về DataFrame Spark để ghi CSV (chuyển ngược từ pandas sang Spark cho đồng nhất)
-        return df.sparkSession.createDataFrame(pdf), f1_scores, runtimes
+        # Trả về DataFrame Spark để ghi CSV.
+        # FIX sập "Serialized task ... exceeds max allowed 128MB" với total.log
+        # (105M dòng / ~3.4M host): bản cũ createDataFrame(pdf_full 7 cột ~151MB)
+        # ship nguyên bảng qua closure 1 task -> vượt giới hạn RPC.
+        # Bản mới chỉ ship 2 cột (host, hybrid_label) rồi join phân tán với `feats`
+        # (đang nằm trên executor), giảm ~5x task size. Chia chunk 500k dòng + union
+        # để mỗi task chỉ ~vài MB, an toàn dù host lên tới chục triệu.
+        print(f"[HYBRID] Tổng số host đưa vào model: {len(pdf):,}")
+        spark = df.sparkSession
+        label_pdf = pdf[["host", "hybrid_label"]]
+        chunk = 500_000
+        labels_sdf = None
+        for i in range(0, len(label_pdf), chunk):
+            part = spark.createDataFrame(label_pdf.iloc[i:i + chunk])
+            labels_sdf = part if labels_sdf is None else labels_sdf.union(part)
+        result = feats.join(labels_sdf, on="host", how="left").fillna({"hybrid_label": 0})
+        return result, f1_scores, runtimes
     except ImportError as e:
         # Thiếu pandas/pyod/sklearn (đúng tình trạng image Docker gốc): bỏ qua model nhưng
         # VẪN TRẢ bảng features Spark nguyên thủy để pipeline ghi CSV + baseline bình thường.
@@ -348,14 +369,22 @@ def core_model(df, anomalies_z, mu, sigma):
         return feats, {}, {}
 
 
-def write_single_csv(df, path):
-    """Ghi DataFrame thành ĐÚNG 1 file CSV có header.
+def write_single_csv(df, path, partitions=1):
+    """Ghi DataFrame thành CSV có header.
 
-    - coalesce(1): gộp về 1 partition để ra 1 file duy nhất (tiện mở bằng Excel/Streamlit).
-    - Chỉ dùng cho các bảng TÓM TẮT (theo ngày / theo host), tuyệt đối không dùng cho dữ liệu thô 11.8M dòng.
+    - partitions=1 (mặc định): coalesce(1) -> ĐÚNG 1 file duy nhất (tiện Excel/Streamlit).
+      Chỉ dùng cho các bảng TÓM TẮT nhỏ (theo ngày / theo host bất thường vài trăm dòng).
+    - partitions>1: repartition(N) -> thư mục chứa N file part-*.csv.
+      BẮT BUỘC cho bảng lớn (host_features_hybrid với total.log ~3.4M host):
+      coalesce(1) dồn hết về 1 executor gây task ~150MB vượt
+      spark.rpc.message.maxSize + OOM. Dashboard (`app/app.py:_read_spark_csv`)
+      đã tự nối mọi part-*.csv nên đọc multi-part bình thường.
     """
-    (df.coalesce(1).write.mode("overwrite").option("header", True).csv(path))
-    print(f"[XUẤT] {path}")
+    if partitions and partitions > 1:
+        (df.repartition(partitions).write.mode("overwrite").option("header", True).csv(path))
+    else:
+        (df.coalesce(1).write.mode("overwrite").option("header", True).csv(path))
+    print(f"[XUẤT] {path} (partitions={partitions})")
 
 
 def fmt_hms(seconds):
@@ -407,7 +436,9 @@ def main():
         # ---- XUẤT ARTIFACTS: 3 file CSV tóm tắt ----
         write_single_csv(daily, os.path.join(args.output, "daily_traffic.csv"))
         write_single_csv(anomalies, os.path.join(args.output, "anomalies_zscore.csv"))
-        write_single_csv(host_models, os.path.join(args.output, "host_features_hybrid.csv"))
+        # Bảng host lớn (~3.4M dòng với total.log): ghi 8 part để tránh
+        # sập "Serialized task ... exceeds max allowed" của coalesce(1).
+        write_single_csv(host_models, os.path.join(args.output, "host_features_hybrid.csv"), partitions=8)
 
         # ---- XUẤT NGƯỠNG CHUẨN cho tầng dashboard realtime dùng lại ----
         # Ghi SUPERSET 2 bộ key để tương thích cả hai phía:

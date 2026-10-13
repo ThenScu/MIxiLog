@@ -23,6 +23,27 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # Thư m
 PROCESSED_DIR = os.path.join(BASE_DIR, "data", "processed")
 OUTPUT_DIR = os.path.join(BASE_DIR, "data", "output")  # Artifacts tươi từ lần chạy Docker
 BASELINE_PATH = os.path.join(BASE_DIR, "data", "baseline_rules.json")
+OUTPUT_BASELINE_PATH = os.path.join(OUTPUT_DIR, "baseline_rules.json")
+
+
+def _resolve_baseline_path():
+    """Chọn file baseline MỚI NHẤT giữa data/baseline_rules.json và data/output/baseline_rules.json.
+
+    - Lần chạy Docker ghi vào /data/output (mount ra data/output/), còn bản cũ
+      nằm ở data/baseline_rules.json. Chỉ đọc 1 chỗ sẽ lệch KPI (vd: hiện 11M
+      dù total.log đã ra 105M). So mtime giống cách _read_spark_csv chọn CSV.
+    """
+    cands = []
+    for p in (BASELINE_PATH, OUTPUT_BASELINE_PATH):
+        if os.path.isfile(p):
+            try:
+                cands.append((os.path.getmtime(p), p))
+            except OSError:
+                pass
+    if not cands:
+        return BASELINE_PATH
+    cands.sort(key=lambda t: t[0], reverse=True)
+    return cands[0][1]
 
 
 # ============================================================================
@@ -122,11 +143,98 @@ def load_hybrid():
     ]), True
 
 
+def _hybrid_part_files():
+    """Tìm bộ part-*.csv mới nhất của bảng hybrid (hoặc ecod fallback).
+
+    Trả về (files, is_single_file): files là list đường dẫn cần đọc, rỗng nếu chưa chạy pipeline.
+    Tách riêng khỏi _read_spark_csv để load summary theo chunk, tránh concat 8 part
+    3.38M dòng vào RAM chỉ để vẽ 2 biểu đồ tổng.
+    """
+    for name in ("host_features_hybrid.csv", "host_features_ecod.csv"):
+        cands = []
+        for base in (PROCESSED_DIR, OUTPUT_DIR):
+            direct = os.path.join(base, name)
+            if os.path.isfile(direct):
+                return [direct], True
+            for folder in (direct, os.path.splitext(direct)[0]):
+                if os.path.isdir(folder):
+                    for f in os.listdir(folder):
+                        if f.startswith("part-") and f.endswith(".csv"):
+                            p = os.path.join(folder, f)
+                            cands.append((os.path.getmtime(p), p))
+        if cands:
+            cands.sort(key=lambda t: t[0], reverse=True)
+            folder = os.path.dirname(cands[0][1])
+            parts = sorted(os.path.join(folder, f) for f in os.listdir(folder)
+                           if f.startswith("part-") and f.endswith(".csv"))
+            return parts, False
+    return [], False
+
+
+@st.cache_data(ttl=600, show_spinner="Đang tổng hợp bảng hybrid (3.4M host, đọc theo chunk)...")
+def load_hybrid_summary(mu_ref):
+    """Tổng hợp NHẸ bảng hybrid gộp: đếm nhãn + Top-20 + mẫu sạch, không giữ full 3.38M dòng.
+
+    - Đọc từng part theo chunk 200k dòng, chỉ giữ ứng viên Top (50/chunk) và
+      reservoir 20k host sạch đầu tiên để tìm mẫu gần mu. RAM đỉnh ~vài chục MB
+      thay vì hàng trăm MB khi concat cả 8 part.
+    - Trả về dict {n_total, n_flagged, n_normal, top20 (DataFrame), clean_sample (DataFrame)}
+      hoặc None khi chưa có artifacts (caller rơi về mock của load_hybrid).
+    """
+    files, single = _hybrid_part_files()
+    if not files:
+        return None
+    use = ["host", "total_requests", "error_rate", "unique_endpoints",
+           "avg_bytes", "true_label", "hybrid_label"]
+    n_total = 0
+    n_flagged = 0
+    top_cands = []
+    clean_reservoir = []
+    try:
+        for fp in files:
+            if single:
+                df = pd.read_csv(fp, usecols=lambda c: c in use)
+                chunks = [df]
+            else:
+                chunks = pd.read_csv(fp, usecols=lambda c: c in use, chunksize=200_000)
+            for ch in chunks:
+                if ch.empty:
+                    continue
+                if "hybrid_label" not in ch.columns:
+                    ch["hybrid_label"] = 0
+                if "true_label" not in ch.columns:
+                    ch["true_label"] = 0
+                n_total += len(ch)
+                n_flagged += int((ch["hybrid_label"] == 1).sum())
+                if "total_requests" in ch.columns:
+                    top_cands.append(ch.nlargest(min(50, len(ch)), "total_requests"))
+                if len(clean_reservoir) < 20_000:
+                    pool = ch[ch["true_label"] == 0]
+                    if not pool.empty:
+                        clean_reservoir.append(pool.head(20_000 - len(clean_reservoir)))
+    except Exception:
+        return None
+    if n_total == 0 or not top_cands:
+        return None
+    top20 = pd.concat(top_cands, ignore_index=True).nlargest(20, "total_requests")
+    clean_sample = pd.DataFrame()
+    if clean_reservoir:
+        clean_all = pd.concat(clean_reservoir, ignore_index=True)
+        clean_all["_dist_mu"] = (clean_all["total_requests"] - float(mu_ref or 0.0)).abs()
+        keep = [c for c in ["host", "total_requests", "error_rate",
+                            "unique_endpoints", "avg_bytes"] if c in clean_all.columns]
+        clean_sample = clean_all.sort_values("_dist_mu").head(10).drop(columns=["_dist_mu"])[keep]
+    return {"n_total": int(n_total), "n_flagged": int(n_flagged),
+            "n_normal": int(n_total - n_flagged), "top20": top20,
+            "clean_sample": clean_sample}
+
+
 def load_baseline():
-    """Tải ngưỡng chuẩn. Fallback default khớp với detector.py khi chưa chạy pipeline."""
-    if os.path.exists(BASELINE_PATH):
+    """Tải ngưỡng chuẩn (ưu tiên file mới nhất). Fallback default khớp với detector.py khi chưa chạy pipeline."""
+    path = _resolve_baseline_path()
+    if os.path.exists(path):
         try:
-            with open(BASELINE_PATH, encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 return json.load(f), False
         except (json.JSONDecodeError, OSError):
             pass
@@ -148,8 +256,15 @@ st.title("Phân tích Nhật ký Truy cập Máy chủ Web")
 
 daily, daily_mock = load_daily()
 anomalies, anom_mock = load_anomalies()
-hybrid_df, hybrid_mock = load_hybrid()
 baseline, base_mock = load_baseline()
+# Summary nhẹ đọc trước (cache, theo chunk): tránh concat 8 part 3.38M dòng
+# của load_hybrid() chỉ để vẽ 2 chart tổng. Chỉ fallback full-load khi chưa có summary.
+mu_ref_global = float(baseline.get("mu", 0.0))
+_hybrid_summary_early = load_hybrid_summary(mu_ref_global)
+if _hybrid_summary_early is not None:
+    hybrid_df, hybrid_mock = _hybrid_summary_early["top20"], False
+else:
+    hybrid_df, hybrid_mock = load_hybrid()
 
 # Cảnh báo nhẹ (màu vàng) thay vì crash đỏ khi đang dùng dữ liệu demo
 if daily_mock or anom_mock or hybrid_mock or base_mock:
@@ -173,27 +288,48 @@ with tab1:
 
     # Biểu đồ đường tương tác: lưu lượng theo ngày + đường Moving Average 3 ngày.
     # MA3 làm mượt nhiễu ngày, giúp thấy xu hướng tăng/giảm rõ hơn đường requests thô.
-    # Dữ liệu gộp 2 nguồn cách nhau 24 năm (NASA 1995 + E-commerce 2019) nên vẽ chung
-    # sẽ thành đường thẳng (trục thời gian bị kéo giãn). Cho chọn từng kỳ + tính lại
-    # MA3 sau lọc (MA3 lưu sẵn lẫn số kỳ kia ở điểm giáp ranh nên sai ý nghĩa).
+    # Pipeline giờ chạy 1 file total.log duy nhất nên vẽ toàn dải ngày, không chia kỳ
+    # NASA/E-commerce như bản cũ (bản cũ lọc year<2000/>=2000 gây chart rỗng khi đổi file).
     st.subheader("Lưu lượng theo ngày & Moving Average 3 ngày")
-    period = st.radio("Kỳ dữ liệu:", ["NASA 1995", "E-commerce 2019", "Tất cả (2 kỳ)"],
-                      horizontal=True, key="period")
     daily_plot = daily.copy()
     daily_plot["date"] = pd.to_datetime(daily_plot["date"], errors="coerce")
-    if period == "NASA 1995":
-        daily_plot = daily_plot[daily_plot["date"].dt.year < 2000]
-    elif period == "E-commerce 2019":
-        daily_plot = daily_plot[daily_plot["date"].dt.year >= 2000]
     daily_plot = daily_plot.sort_values("date")
-    # Tính lại MA3 trong đúng kỳ đang xem (rolling 3 ngày, ngày đầu thiếu điểm thì lấy TB số ngày có)
+    # Tính lại MA3 trên toàn dải đang xem (rolling 3 ngày, ngày đầu thiếu điểm thì lấy TB số ngày có)
     daily_plot["moving_avg_3d"] = daily_plot["requests"].rolling(3, min_periods=1).mean()
     fig_line = px.line(daily_plot, x="date", y=["requests", "moving_avg_3d"],
                        labels={"value": "Số request", "date": "Ngày", "variable": "Chuỗi"},
-                       title="Requests/ngày (xanh) vs MA3 (cam — xu hướng mượt)")
+                       title="Requests/ngày vs MA3 (toàn bộ total.log — kéo thanh dưới để zoom)")
+    # Thanh trượt zoom + nút nhanh: dải ngày quá dài (1995→2037) nên chart toàn cảnh bị bẹt.
+    # rangeslider cho kéo chuột chọn khoảng ngày, rangeselector nhảy 1 phát tới vùng quan tâm.
+    # Muốn vào đỉnh 01/2019 khi báo cáo: bấm "1 năm" rồi kéo slider tới 01/2019, hoặc bôi đen đoạn đó.
+    fig_line.update_xaxes(
+        rangeslider_visible=True,
+        rangeselector=dict(buttons=[
+            dict(count=6, label="6 tháng", step="month", stepmode="backward"),
+            dict(count=1, label="1 năm", step="year", stepmode="backward"),
+            dict(step="all", label="Tất cả"),
+        ]),
+    )
+    # Đánh dấu điểm nghi timestamp bẩn: ngày tương lai duy nhất 2037-12-27 (~1.24M requests)
+    # kéo ra đoạn chéo 2026→2037. Giữ nguyên số, chỉ annotate để báo cáo trả lời được.
+    dirty = daily_plot[daily_plot["date"].dt.year >= 2030]
+    if not dirty.empty:
+        d0 = dirty.iloc[0]
+        fig_line.add_annotation(x=d0["date"], y=float(d0["requests"]),
+                                text=f"Nghi timestamp bẩn: {d0['date'].date()} "
+                                     f"({int(d0['requests']):,} req)",
+                                showarrow=True, arrowhead=2)
     st.plotly_chart(fig_line, use_container_width=True)
-    st.caption("Dữ liệu gộp 2 nguồn cách nhau 24 năm (thiếu 1995-08-02 trong log gốc); "
-               "MA3 được tính lại trong từng kỳ đang xem.")
+    st.caption("Mẹo trình bày: bôi đen 1 đoạn trên chart để zoom, double-click để về toàn cảnh; "
+               "hoặc kéo thanh trượt / bấm nút 6 tháng – 1 năm – Tất cả.")
+    dmin, dmax = daily_plot["date"].min(), daily_plot["date"].max()
+    if pd.notna(dmin) and pd.notna(dmax):
+        st.caption(f"total.log: {dmin.date()} → {dmax.date()} "
+                   f"({len(daily_plot):,} ngày, {int(daily_plot['requests'].sum()):,} dòng). "
+                   "MA3 tính trên toàn dải.")
+    else:
+        st.caption(f"Tổng {len(daily_plot):,} ngày, {int(daily_plot['requests'].sum()):,} dòng. "
+                   "MA3 tính trên toàn dải.")
 
     # Biểu đồ Bar P50/P90/P99: nếu P99 >> P50 chứng tỏ phân phối LỆCH PHẢI
     # (đa số response nhỏ, thiểu số response khổng lồ kéo Mean lên cao).
@@ -213,19 +349,50 @@ with tab1:
         n_clean = max(n_hosts_total - n_anom, 0)
         st.info(f"Host bình thường: **{n_clean:,}** / {n_hosts_total:,} "
                 f"({n_clean / n_hosts_total:.2%} — không vi phạm Z > 3)")
-    st.subheader("Đặc trưng đa biến & nhãn mô hình cốt lõi")
-    st.dataframe(hybrid_df.head(20), use_container_width=True)
-    if "true_label" in hybrid_df.columns:
-        # Mẫu host sạch: true_label == 0, ưu tiên host có requests gần mu nhất (điển hình nhất)
-        mu_ref = float(baseline.get("mu", 0.0))
-        clean_pool = hybrid_df[hybrid_df["true_label"] == 0].copy()
-        if not clean_pool.empty:
-            clean_pool["_dist_mu"] = (clean_pool["total_requests"] - mu_ref).abs()
-            clean_sample = clean_pool.sort_values("_dist_mu").head(10).drop(columns=["_dist_mu"])
-            cols = [c for c in ["host", "total_requests", "error_rate",
-                                "unique_endpoints", "avg_bytes"] if c in clean_sample.columns]
+    st.subheader("Tổng quan mô hình cốt lõi (toàn bộ host gộp)")
+    mu_ref = float(baseline.get("mu", 0.0))
+    # Summary nhẹ theo chunk (cache 10p): né concat 8 part 3.38M dòng chỉ để vẽ 2 chart.
+    summary = None if hybrid_mock else load_hybrid_summary(mu_ref)
+    if summary is not None:
+        n_total, n_normal, n_flagged = summary["n_total"], summary["n_normal"], summary["n_flagged"]
+        # Pie 99.99/0.01% bị Plotly làm tròn thành "100%" gây hiểu lầm nên dùng 2 metric
+        # hiện đúng 4 chữ số thập phân + 1 bar ngang ghi số đếm tuyệt đối trên từng cột.
+        m_ok, m_flag = st.columns(2)
+        m_ok.metric("Bình thường", f"{n_normal:,}", f"{n_normal / n_total:.4%} tổng số host")
+        m_flag.metric("HYBRID gắn cờ", f"{n_flagged:,}", f"{n_flagged / n_total:.4%} tổng số host")
+        fig_split = px.bar(x=["Bình thường", "HYBRID gắn cờ"], y=[n_normal, n_flagged],
+                           text=[f"{n_normal:,}", f"{n_flagged:,}"],
+                           labels={"x": "Nhãn HYBRID", "y": "Số host"},
+                           title=f"Phân bổ nhãn HYBRID ({n_total:,} host)")
+        fig_split.update_traces(textposition="outside")
+        st.plotly_chart(fig_split, use_container_width=True)
+        st.caption(f"Đối chiếu: Z-Score bắt **{n_anom}** host — HYBRID gắn cờ **{n_flagged}** host "
+                   "(ngưỡng top-rate lấy theo Z-Score nên 2 số bằng nhau là đúng thiết kế).")
+        top20 = summary["top20"].sort_values("total_requests", ascending=True)
+        fig_top = px.bar(top20, x="total_requests", y="host", color="hybrid_label",
+                         orientation="h",
+                         labels={"total_requests": "Số request", "host": "Host",
+                                 "hybrid_label": "HYBRID"},
+                         title="Top-20 host theo total_requests (màu = nhãn HYBRID)")
+        st.plotly_chart(fig_top, use_container_width=True)
+        st.subheader("Đặc trưng đa biến & nhãn mô hình cốt lõi (Top-20)")
+        st.dataframe(summary["top20"], use_container_width=True)
+        if not summary["clean_sample"].empty:
             st.subheader("Mẫu host bình thường (điển hình, gần mu nhất)")
-            st.dataframe(clean_sample[cols], use_container_width=True)
+            st.dataframe(summary["clean_sample"], use_container_width=True)
+    else:
+        st.subheader("Đặc trưng đa biến & nhãn mô hình cốt lõi")
+        st.dataframe(hybrid_df.head(20), use_container_width=True)
+        if "true_label" in hybrid_df.columns:
+            # Mẫu host sạch: true_label == 0, ưu tiên host có requests gần mu nhất (điển hình nhất)
+            clean_pool = hybrid_df[hybrid_df["true_label"] == 0].copy()
+            if not clean_pool.empty:
+                clean_pool["_dist_mu"] = (clean_pool["total_requests"] - mu_ref).abs()
+                clean_sample = clean_pool.sort_values("_dist_mu").head(10).drop(columns=["_dist_mu"])
+                cols = [c for c in ["host", "total_requests", "error_rate",
+                                    "unique_endpoints", "avg_bytes"] if c in clean_sample.columns]
+                st.subheader("Mẫu host bình thường (điển hình, gần mu nhất)")
+                st.dataframe(clean_sample[cols], use_container_width=True)
     # ---- Thẻ mô hình cốt lõi duy nhất: HYBRID (IForest + COPOD) ----
     # Đọc khối core_model (pipeline bản production); fallback dict 1 key / baseline cũ.
     st.subheader("Mô hình Phát hiện Cốt lõi")
@@ -246,18 +413,18 @@ with tab1:
                    "điểm số min-max về [0,1] rồi lấy trung bình, cắt theo ngưỡng top-rate Z-Score.")
     else:
         st.caption("Chưa có kết quả mô hình (chạy pipeline bản mới để huấn luyện core model).")
-        # Tổng giờ chạy Spark (pipeline ghi từ lần chạy có bấm giờ; baseline cũ thiếu key -> fallback).
-        total_s = baseline.get("total_runtime_s")
-        total_hms = baseline.get("total_runtime_hms")
-        if total_s is not None:
-            st.info(f"⏱ Tổng thời gian chạy Spark: **{total_hms or str(total_s) + 's'}** "
-                    f"({float(total_s):,.1f}s) trên {total_req:,} dòng hợp lệ.")
-        else:
-            st.caption("⏱ Tổng thời gian chạy Spark: chưa rõ (chạy lại pipeline bản mới để đo).")
+    # Tổng giờ chạy Spark: luôn hiện (trước đây nằm trong nhánh else nên có F1 là mất).
+    total_s = baseline.get("total_runtime_s")
+    total_hms = baseline.get("total_runtime_hms")
+    if total_s is not None:
+        st.info(f"⏱ Tổng thời gian chạy Spark: **{total_hms or str(total_s) + 's'}** "
+                f"({float(total_s):,.1f}s) trên {total_req:,} dòng hợp lệ.")
+    else:
+        st.caption("⏱ Tổng thời gian chạy Spark: chưa rõ (chạy lại pipeline bản mới để đo).")
 
 # ------------------------- TAB 2: LIVE & FILE INSPECTOR -------------------------
 with tab2:
-    inspector = LogInspector(BASELINE_PATH)  # Nạp 1 lần, tái dùng cho cả upload + test 1 dòng
+    inspector = LogInspector(_resolve_baseline_path())  # Dùng cùng baseline mới nhất với Tab 1
     st.caption("Quét realtime bằng 3 rule kế thừa từ mô hình cốt lõi **HYBRID (IForest+COPOD)**: "
                "Z-Score lưu lượng / P99 tài nguyên / error_rate rà quét "
                "(ngưỡng học từ batch Spark, xử lý bằng Python thuần — không qua Spark).")
