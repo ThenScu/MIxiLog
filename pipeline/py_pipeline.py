@@ -96,24 +96,42 @@ def parse_args():
 
 
 def resolve_inputs(input_path):
-    """Chuẩn hoá --input thành LIST đường dẫn file (giống logic resolve_inputs của Spark)."""
-    if os.path.isdir(input_path):
-        paths = sorted(glob.glob(os.path.join(input_path, "*")))
-    elif any(ch in input_path for ch in "*?["):
-        paths = sorted(glob.glob(input_path))
-        if not paths:
-            print(f"[LỖI] Glob không khớp file nào: {input_path}", file=sys.stderr)
+    """Chuẩn hoá --input thành LIST đường dẫn file (giống logic resolve_inputs của Spark).
+
+    Hỗ trợ NHIỀU pattern phân cách bằng dấu phẩy (vd "data/*.log,data/synth/*.log")
+    — mỗi pattern tự resolve rồi gộp + dedupe, giữ thứ tự.
+    """
+    paths = []
+    for pat in input_path.split(","):
+        pat = pat.strip()
+        if not pat:
+            continue
+        if os.path.isdir(pat):
+            paths += sorted(glob.glob(os.path.join(pat, "*")))
+        elif any(ch in pat for ch in "*?["):
+            sub = sorted(glob.glob(pat))
+            if not sub:
+                print(f"[LỖI] Glob không khớp file nào: {pat}", file=sys.stderr)
+                sys.exit(1)
+            paths += sub
+        elif os.path.exists(pat):
+            paths.append(pat)
+        else:
+            print(f"[LỖI] Không tìm thấy input: {pat}", file=sys.stderr)
+            print('       Vd: --input "data/*.log"  hoặc  --input "data/*.log,data/synth/*.log"',
+                  file=sys.stderr)
             sys.exit(1)
-    elif os.path.exists(input_path):
-        paths = [input_path]
-    else:
-        print(f"[LỖI] Không tìm thấy input: {input_path}", file=sys.stderr)
-        print('       Vd: --input "data/*.log"  hoặc  --input data/NASA.log', file=sys.stderr)
-        sys.exit(1)
-    if not paths:
+    # dedupe giữ thứ tự (pattern có thể overlap)
+    seen, uniq = set(), []
+    for p in paths:
+        k = os.path.normpath(p)
+        if k not in seen:
+            seen.add(k)
+            uniq.append(p)
+    if not uniq:
         print(f"[LỖI] Không có file nào trong: {input_path}", file=sys.stderr)
         sys.exit(1)
-    return paths
+    return uniq
 
 
 # ============================================================================

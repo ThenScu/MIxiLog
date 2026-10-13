@@ -16,6 +16,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from demo_log_gen import ensure_demo_logs  # File demo nằm ở data/demo/ (tự sinh nếu thiếu)
 from detector import LogInspector  # Logic kiểm tra realtime/upload (chạy cùng thư mục app/)
 
 # --- Đường dẫn: tính từ vị trí file app.py để chạy từ đâu cũng đúng ---
@@ -427,7 +428,7 @@ with tab2:
     inspector = LogInspector(_resolve_baseline_path())  # Dùng cùng baseline mới nhất với Tab 1
     st.caption("Quét realtime bằng 3 rule kế thừa từ mô hình cốt lõi **HYBRID (IForest+COPOD)**: "
                "Z-Score lưu lượng / P99 tài nguyên / error_rate rà quét "
-               "(ngưỡng học từ batch Spark, xử lý bằng Python thuần — không qua Spark).")
+               "(ngưỡng học từ batch offline, xử lý bằng Python thuần — không qua Spark).")
 
     def _show_scan_result(alerts, summary):
         """Hiển thị chung cho cả 3 đường quét (demo nhỏ / demo LỚN / upload tay):
@@ -442,34 +443,50 @@ with tab2:
         if total:
             st.info(f"Host bình thường: **{n_clean}** / {total} "
                     f"({(n_clean / total):.0%} — không vi phạm rule nào)")
+            st.caption(f"nguồn Z = {summary.get('z_source')} "
+                       f"(mu = {summary.get('mu'):,}, sigma = {summary.get('sigma'):,}) · "
+                       f"{summary.get('n_lines', 0):,} dòng parse được · "
+                       f"n_dropped = {summary.get('n_dropped', 0)} dòng sai format")
             top_clean = summary.get("top_clean") or []
             if top_clean:
                 st.subheader("Mẫu host bình thường")
                 st.dataframe(pd.DataFrame(top_clean), use_container_width=True)
 
     st.subheader("Tải file log mới để quét cảnh báo")
-    # Nút demo 1 chạm: đọc sẵn data/demo_attack.log (3.507 dòng, 3 kịch bản tấn công)
-    # để khi thuyết trình chỉ cần bấm 1 nút là hiện ngay bảng 3 cảnh báo.
-    DEMO_ATTACK_PATH = os.path.join(BASE_DIR, "data", "demo_attack.log")
-    if os.path.exists(DEMO_ATTACK_PATH):
+    # Nguồn ngưỡng Z-Score: file demo/upload chỉ có vài chục host nên mu/sigma cục bộ
+    # từ chính file đó là đúng đắn; "Baseline lịch sử" giữ nguyên ngưỡng học từ batch.
+    z_choice = st.radio(
+        "Nguồn ngưỡng Z-Score:",
+        ["Tính từ chính file này", "Baseline lịch sử"],
+        index=0, horizontal=True,
+        help="Z = (số request của host − mu) / sigma. Chế độ đầu tính mu, sigma TỪ CHÍNH FILE "
+             "đang quét (phù hợp file mẫu nhỏ); chế độ 2 dùng mu, sigma học từ toàn bộ dữ liệu "
+             "lịch sử đã chạy batch.")
+    z_arg = "baseline" if z_choice.startswith("Baseline") else "local"
+
+    # File demo nằm ở data/demo/ (để glob data/*.log của pipeline không nuốt nhầm).
+    # ensure_demo_logs() tự sinh file nhỏ nếu bản clone mới chưa có -> nút không bị ẩn.
+    demo_paths = ensure_demo_logs(BASE_DIR)
+    DEMO_ATTACK_PATH = demo_paths.get("small")
+    DEMO_BIG_PATH = demo_paths.get("big")
+    if DEMO_ATTACK_PATH:
         if st.button("Dùng ngay file demo_attack.log mẫu (3.507 dòng, 3 kịch bản tấn công)"):
             with open(DEMO_ATTACK_PATH, encoding="utf-8", errors="ignore") as f:
                 demo_lines = f.read().splitlines()
-            st.write(f"Đã đọc **{len(demo_lines)}** dòng từ `data/demo_attack.log`, "
+            st.write(f"Đã đọc **{len(demo_lines)}** dòng từ `data/demo/demo_attack.log`, "
                      "đang kiểm tra theo 3 rule (Z-Score / P99 / Scanner)...")
-            demo_alerts, demo_summary = inspector.check_file(demo_lines)
+            demo_alerts, demo_summary = inspector.check_file(demo_lines, z_source=z_arg)
             _show_scan_result(demo_alerts, demo_summary)
-    # Nút demo LỚN: data/demo_attack_big.log (~500k dòng, ~45MB) để test sức chịu
+    # Nút demo LỚN: data/demo/demo_attack_big.log (~500k dòng, ~45MB) để test sức chịu
     # của đường upload. Lưu ý demo: đường này xử lý bằng Python thuần (detector.py),
     # KHÔNG qua Apache Spark (Spark chỉ chạy offline qua spark-submit).
-    DEMO_BIG_PATH = os.path.join(BASE_DIR, "data", "demo_attack_big.log")
-    if os.path.exists(DEMO_BIG_PATH):
+    if DEMO_BIG_PATH:
         if st.button("Dùng file demo LỚN (~500.000 dòng, test sức chịu đường upload)"):
             with st.spinner("Đang quét ~500.000 dòng bằng Python (không qua Spark), chờ vài giây..."):
                 with open(DEMO_BIG_PATH, encoding="utf-8", errors="ignore") as f:
                     big_lines = f.read().splitlines()
-                big_alerts, big_summary = inspector.check_file(big_lines)
-            st.write(f"Đã quét **{len(big_lines)}** dòng từ `data/demo_attack_big.log` "
+                big_alerts, big_summary = inspector.check_file(big_lines, z_source=z_arg)
+            st.write(f"Đã quét **{len(big_lines)}** dòng từ `data/demo/demo_attack_big.log` "
                      "theo 3 rule (Z-Score / P99 / Scanner)...")
             _show_scan_result(big_alerts, big_summary)
     uploaded = st.file_uploader("Hoặc chọn file .log / .txt khác (mỗi dòng 1 bản ghi log)", type=["log", "txt"])
@@ -477,7 +494,7 @@ with tab2:
         # Đọc bytes -> decode từng dòng (errors="ignore" để 1 ký tự lạ không làm hỏng cả file)
         lines = uploaded.read().decode("utf-8", errors="ignore").splitlines()
         st.write(f"Đã đọc **{len(lines)}** dòng, đang kiểm tra theo 3 rule (Z-Score / P99 / Scanner)...")
-        alerts, summary = inspector.check_file(lines)
+        alerts, summary = inspector.check_file(lines, z_source=z_arg)
         # Bảng cảnh báo các IP vi phạm ngay lập tức, host nguy hiểm nhất lên đầu + đối chứng host sạch
         _show_scan_result(alerts, summary)
 
